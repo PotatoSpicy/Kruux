@@ -1,4 +1,5 @@
 const db = require('./db');
+const plans = require('./plans');
 
 let smtp;
 function getSmtp() {
@@ -45,6 +46,10 @@ async function deliver({ userId, from, to, replyTo, subject, text }) {
 async function sendReminder(reminderId) {
   const r = db.get('reminders', reminderId);
   if (!r || r.status === 'sent') return r;
+  // Claim the reminder before any await, so a double-click or an overlapping engine run can't send it twice.
+  // A claim older than 5 minutes is treated as a crashed send and may be retried.
+  if (r.status === 'sending' && Date.now() - new Date(r.sendingAt).getTime() < 5 * 60 * 1000) return r;
+  db.update('reminders', r.id, { status: 'sending', sendingAt: new Date().toISOString() });
   const inv = db.get('invoices', r.invoiceId);
   const client = inv && db.get('clients', inv.clientId);
   const user = db.get('users', r.userId);
@@ -59,13 +64,25 @@ async function sendReminder(reminderId) {
       to: client.email,
       replyTo: user.replyTo || user.email,
       subject: r.subject,
-      text: r.body,
+      text: plans.isPaid(user) ? r.body : r.body + plans.footer(),
     });
     return db.update('reminders', r.id, { status: 'sent', sentAt: new Date().toISOString(), provider: out.provider, messageId: out.messageId, error: null });
   } catch (e) {
     console.error('[mail] send failed:', e.message);
-    return db.update('reminders', r.id, { status: 'failed', error: e.message });
+    return db.update('reminders', r.id, { status: 'failed', error: e.message, attempts: (r.attempts || 0) + 1 });
   }
 }
 
-module.exports = { sendReminder, emailMode };
+// Product email from Kruux itself (waitlist confirmations, owner notices), not from a user's business.
+// With userId, preview-mode copies land in that user's Outbox.
+async function sendSystemEmail({ to, subject, text, userId = null }) {
+  const fromAddr = process.env.EMAIL_FROM || 'hello@example.com';
+  const out = await deliver({ userId, from: `"Kruux" <${fromAddr}>`, to, replyTo: process.env.EMAIL_REPLY_TO || undefined, subject, text });
+  if (out.provider === 'preview') console.log(`[mail:preview] to ${to}: ${subject}\n${text}\n`);
+  return out;
+}
+
+// Automatic tries per reminder (first send plus hourly retries) before it waits for the user.
+const MAX_ATTEMPTS = 3;
+
+module.exports = { sendReminder, sendSystemEmail, emailMode, MAX_ATTEMPTS };

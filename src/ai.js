@@ -1,5 +1,7 @@
 // Drafts reminder emails. Uses Claude when ANTHROPIC_API_KEY is set, otherwise solid templates.
 const { pretty, daysBetween, today } = require('./dates');
+const plans = require('./plans');
+const insights = require('./insights');
 
 const TONES = {
   warm: 'Warm and friendly, like a freelancer writing to a client they like. Light, personable, appreciative.',
@@ -7,16 +9,23 @@ const TONES = {
   direct: 'Brief and direct. Polite but no small talk; gets straight to the point.',
 };
 
-const money = (n, c = 'USD') => {
-  try { return new Intl.NumberFormat('en-US', { style: 'currency', currency: c }).format(n); }
-  catch { return `${c} ${Number(n).toFixed(2)}`; }
-};
+const { money, plural } = require('./format');
 
-const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+// A late fee is only ever mentioned when the user has said their terms include one, the invoice
+// is overdue, and the step is firm (4 or 5).
+function lateFee(user, invoice, firmness, daysOverdue) {
+  const f = user.lateFee;
+  if (!f || !(Number(f.value) > 0) || daysOverdue <= 0 || firmness < 4) return null;
+  const amount = f.kind === 'flat' ? Number(f.value) : Math.round(invoice.amount * Number(f.value)) / 100;
+  return f.kind === 'flat' ? `a late fee of ${money(amount, invoice.currency)}, as set out in my payment terms`
+    : `a late fee of ${f.value}% (${money(amount, invoice.currency)}), as set out in my payment terms`;
+}
 
 function buildContext({ user, client, invoice, step, history }) {
   const daysOverdue = daysBetween(invoice.dueDate, today());
   const firstContact = !history.length;
+  const tone = client.id ? insights.toneFor(client) : (TONES[client.tone] ? client.tone : 'warm');
+  const firmness = firstContact ? Math.min(step.firmness, 3) : step.firmness;
   return {
     sender_name: user.fromName || user.name || '',
     business_name: user.businessName || '',
@@ -28,14 +37,17 @@ function buildContext({ user, client, invoice, step, history }) {
     issue_date: invoice.issueDate ? pretty(invoice.issueDate) : null,
     due_date: pretty(invoice.dueDate),
     timing: daysOverdue < 0 ? `due in ${plural(-daysOverdue, 'day')}` : daysOverdue === 0 ? 'due today' : `${plural(daysOverdue, 'day')} overdue`,
-    payment_link: invoice.paymentUrl || null,
+    payment_link: invoice.paymentUrl || invoice.clientPageUrl || null,
+    payment_link_is_invoice_page: Boolean(invoice.clientPageUrl && !invoice.paymentUrl),
+    client_reply_link: invoice.clientPageUrl && invoice.paymentUrl ? invoice.clientPageUrl : null,
+    late_fee: lateFee(user, invoice, firmness, daysOverdue),
     reminder_stage: step.label,
     // Never open with a "final notice" if this is the first email the client gets about it.
-    firmness_1_to_5: firstContact ? Math.min(step.firmness, 3) : step.firmness,
+    firmness_1_to_5: firmness,
     first_contact_about_this_invoice: firstContact,
     previous_reminders_sent: history.map((h) => ({ sent: h.sentAt?.slice(0, 10), subject: h.subject })),
-    tone: TONES[client.tone] || TONES.warm,
-    tone_key: TONES[client.tone] ? client.tone : 'warm',
+    tone: TONES[tone] || TONES.warm,
+    tone_key: TONES[tone] ? tone : 'warm',
     notes_about_this_client: client.notes || null,
   };
 }
@@ -45,8 +57,10 @@ Rules:
 - Plain text, 50-130 words. Human, polite, never passive-aggressive.
 - Match the requested tone and firmness (1 = gentle heads-up, 5 = clear final request asking for a payment date). Even at 5, stay courteous.
 - Use ONLY the facts provided. Never invent late fees, interest, legal action, deadlines or consequences.
+- If late_fee is given, mention it once, plainly and without threat. If it is null, never mention fees.
 - If this is not the first reminder, acknowledge it briefly and don't repeat earlier wording.
-- If a payment link is provided, put it on its own line.
+- If a payment link is provided, put it on its own line. If payment_link_is_invoice_page is true, introduce it as the page to view the invoice, pay, or say when payment is coming.
+- If client_reply_link is given, add one short line near the end inviting them to use it if they've already paid or need more time, with the link on its own line.
 - Offer to resend the invoice or help if something is blocking payment.
 - Greet the contact by first name if given, otherwise use a neutral greeting.
 - End with the signature exactly as given.
@@ -88,7 +102,11 @@ function templateDraft(ctx) {
   const hi = first ? (t === 'neutral' ? `Hello ${first},` : `Hi ${first},`) : t === 'warm' ? 'Hi there,' : 'Hello,';
   const ref = `invoice ${n} for ${ctx.amount}`;
   const Ref = `Invoice ${n} for ${ctx.amount}`;
-  const link = ctx.payment_link ? `You can pay here:\n${ctx.payment_link}` : '';
+  const link = !ctx.payment_link ? '' : ctx.payment_link_is_invoice_page
+    ? `${{ warm: 'You can view the invoice and pay here, or let me know when it\'s coming:', neutral: 'You can view and pay the invoice here, or tell me when payment is scheduled:', direct: 'View and pay, or give a payment date:' }[t]}\n${ctx.payment_link}`
+    : `You can pay here:\n${ctx.payment_link}`;
+  const replyLine = ctx.client_reply_link ? `${{ warm: 'Already paid, or need a few more days? You can let me know in one click here:', neutral: 'If it is already paid or you need more time, you can let me know here:', direct: 'Already paid or need more time? Tell me here:' }[t]}\n${ctx.client_reply_link}` : '';
+  const fee = ctx.late_fee ? `Please note that ${ctx.late_fee} now applies.` : '';
   const earlier = prior >= 2 ? "I've reached out a couple of times already" : prior === 1 ? "I've reached out once already" : '';
 
   const opener = {
@@ -126,20 +144,27 @@ function templateDraft(ctx) {
   ][Math.min(5, Math.max(1, f)) - 1];
 
   const signoff = { warm: 'Thanks so much,', neutral: 'Thank you,', direct: 'Thanks,' }[t];
-  const parts = [hi, [opener, S.core[t]].filter(Boolean).join(' '), link, S.help[t], `${signoff}\n${ctx.signature}`].filter(Boolean);
+  const parts = [hi, [opener, S.core[t], fee].filter(Boolean).join(' '), link, S.help[t], replyLine, `${signoff}\n${ctx.signature}`].filter(Boolean);
   return { subject: S.subject, body: parts.join('\n\n') };
 }
 
 async function draftReminder(args) {
+  // Each reminder links to the invoice's client page (pay, "I've paid", "I'll pay by..."), unless switched off.
+  if (args.invoice.id && args.user.clientPage !== false) {
+    const portal = require('./portal');
+    args = { ...args, invoice: { ...args.invoice, clientPageUrl: portal.urlFor(args.invoice) } };
+  }
   const ctx = buildContext(args);
   let draft, aiGenerated = false;
-  if (process.env.ANTHROPIC_API_KEY) {
+  // Claude-written drafts are a paid feature; the free plan uses the templates.
+  if (process.env.ANTHROPIC_API_KEY && plans.isPaid(args.user)) {
     try { draft = await callClaude(ctx); aiGenerated = true; }
     catch (e) { console.error('[ai] Draft failed, falling back to template:', e.message); }
   }
   if (!draft) draft = templateDraft(ctx);
-  if (ctx.payment_link && !draft.body.includes(ctx.payment_link)) draft.body += `\n\nPay online: ${ctx.payment_link}`;
+  if (ctx.payment_link && !draft.body.includes(ctx.payment_link)) draft.body += `\n\n${ctx.payment_link_is_invoice_page ? 'View and pay the invoice' : 'Pay online'}: ${ctx.payment_link}`;
+  if (ctx.client_reply_link && !draft.body.includes(ctx.client_reply_link)) draft.body += `\n\nAlready paid, or need more time? ${ctx.client_reply_link}`;
   return { ...draft, aiGenerated };
 }
 
-module.exports = { draftReminder, templateDraft, buildContext, money, TONES };
+module.exports = { draftReminder, templateDraft, buildContext, money, TONES, lateFee };

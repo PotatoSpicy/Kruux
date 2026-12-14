@@ -1,19 +1,10 @@
-// Your own SaaS subscription ($29/mo) via Stripe Checkout + webhooks. Disabled unless env vars are set.
+// The paid plan ($24.99/mo) via Stripe Checkout + webhooks. Disabled unless env vars are set.
+// Plan rules (what free vs. paid can do) live in plans.js.
 const crypto = require('crypto');
 const db = require('./db');
 
 const enabled = () => !!(process.env.STRIPE_SECRET_KEY && process.env.STRIPE_PRICE_ID);
 const base = () => process.env.BASE_URL || `http://localhost:${process.env.PORT || 3000}`;
-
-function isActive(user) {
-  if (!enabled()) return true;
-  if (user.plan === 'active') return true;
-  return Date.now() < new Date(user.trialEndsAt || 0).getTime();
-}
-
-function trialDaysLeft(user) {
-  return Math.max(0, Math.ceil((new Date(user.trialEndsAt || 0).getTime() - Date.now()) / 864e5));
-}
 
 async function stripe(path, params = {}, method = 'POST') {
   const body = new URLSearchParams(params).toString();
@@ -33,7 +24,7 @@ async function checkout(req, res) {
     mode: 'subscription',
     'line_items[0][price]': process.env.STRIPE_PRICE_ID,
     'line_items[0][quantity]': '1',
-    success_url: `${base()}/billing?msg=${encodeURIComponent('Subscription active. Thank you!')}`,
+    success_url: `${base()}/billing?msg=${encodeURIComponent('You’re on the paid plan. Reminders now run on their own.')}`,
     cancel_url: `${base()}/billing`,
     client_reference_id: req.user.id,
   };
@@ -70,10 +61,10 @@ function webhook(req, res) {
     const user = db.find('users', (u) => u.stripeCustomerId === obj.customer);
     if (user) {
       const active = ['active', 'trialing', 'past_due'].includes(obj.status) && event.type !== 'customer.subscription.deleted';
-      db.update('users', user.id, { plan: active ? 'active' : 'inactive' });
+      db.update('users', user.id, { plan: active ? 'active' : 'free' });
     }
   }
   res.json({ received: true });
 }
 
-module.exports = { enabled, isActive, trialDaysLeft, checkout, portal, webhook, verifySignature };
+module.exports = { enabled, checkout, portal, webhook, verifySignature };
