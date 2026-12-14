@@ -3,16 +3,10 @@ const db = require('./db');
 const { today, addDays } = require('./dates');
 const { draftReminder } = require('./ai');
 const { sendReminder } = require('./mailer');
-const billing = require('./billing');
+const plans = require('./plans');
 const integrations = require('./integrations');
 
-const DEFAULT_SEQUENCE = [
-  { offset: -3, label: 'Friendly heads-up', firmness: 1 },
-  { offset: 1, label: 'Just past due', firmness: 2 },
-  { offset: 7, label: 'One-week follow-up', firmness: 3 },
-  { offset: 14, label: 'Two-week follow-up', firmness: 4 },
-  { offset: 30, label: 'Final reminder', firmness: 5 },
-];
+const { DEFAULT_SEQUENCE } = plans;
 
 // Index of the furthest step whose date has arrived, or -1.
 function currentStep(sequence, dueDate, on = today()) {
@@ -22,7 +16,7 @@ function currentStep(sequence, dueDate, on = today()) {
 }
 
 function nextStepDate(user, inv) {
-  const seq = user.sequence || DEFAULT_SEQUENCE;
+  const seq = plans.sequenceFor(user);
   const sent = db.all('reminders', (r) => r.invoiceId === inv.id).map((r) => r.step);
   const maxDone = sent.length ? Math.max(...sent) : -1;
   const next = seq.findIndex((s, i) => i > maxDone && addDays(inv.dueDate, s.offset) > today());
@@ -33,7 +27,7 @@ async function processInvoice(user, inv) {
   if (inv.status !== 'open' || inv.paused) return null;
   const client = db.get('clients', inv.clientId);
   if (!client || client.paused || !client.email) return null;
-  const seq = user.sequence || DEFAULT_SEQUENCE;
+  const seq = plans.sequenceFor(user);
   const idx = currentStep(seq, inv.dueDate);
   if (idx < 0) return null;
 
@@ -48,7 +42,7 @@ async function processInvoice(user, inv) {
     userId: user.id, invoiceId: inv.id, clientId: client.id, step: idx, stepLabel: seq[idx].label,
     status: 'draft', subject: draft.subject, body: draft.body, aiGenerated: draft.aiGenerated, scheduledFor: today(),
   });
-  if (user.autoSend && billing.isActive(user)) return sendReminder(reminder.id);
+  if (user.autoSend && plans.isPaid(user)) return sendReminder(reminder.id);
   return reminder;
 }
 
@@ -60,8 +54,9 @@ function cleanupSettled(userId) {
   }
 }
 
+// Free accounts only run when the user clicks, and never sync (connections are a paid feature).
 async function runForUser(user, { sync = true } = {}) {
-  if (sync) await integrations.syncAll(user.id);
+  if (sync && plans.isPaid(user)) await integrations.syncAll(user.id);
   cleanupSettled(user.id);
   let created = 0;
   for (const inv of db.all('invoices', (i) => i.userId === user.id && i.status === 'open')) {
@@ -76,7 +71,8 @@ async function tick() {
   if (running) return;
   running = true;
   try {
-    for (const user of db.all('users')) await runForUser(user);
+    // The schedule is the paid plan's automatic follow-up; free accounts are skipped.
+    for (const user of db.all('users', plans.isPaid)) await runForUser(user);
   } finally {
     running = false;
   }

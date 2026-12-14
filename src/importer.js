@@ -1,5 +1,7 @@
 // Shared upsert logic for CSV imports, manual entry and accounting-tool syncs.
 const db = require('./db');
+const plans = require('./plans');
+const LIMIT_SKIP = `free plan limit of ${plans.FREE_OPEN_INVOICES} open invoices`;
 const { normalizeDate, today, addDays } = require('./dates');
 
 // ---------- CSV parsing (RFC 4180-ish: quoted fields, escaped quotes, CRLF) ----------
@@ -77,10 +79,11 @@ function upsertInvoice(userId, inv, source = 'csv') {
   if (!Number.isFinite(inv.amount)) return 'skipped:missing amount';
   if (!inv.client || (!inv.client.name && !inv.client.email)) return 'skipped:missing client';
   const dueDate = inv.dueDate || addDays(inv.issueDate || today(), 30);
-  const client = upsertClient(userId, inv.client, source);
   const existing =
     (inv.externalId && db.find('invoices', (x) => x.userId === userId && x.source === source && x.externalId === inv.externalId)) ||
     db.find('invoices', (x) => x.userId === userId && x.number === inv.number && x.source === source);
+  if (!existing && inv.status !== 'paid' && !plans.hasRoomForOpenInvoice(userId)) return `skipped:${LIMIT_SKIP}`;
+  const client = upsertClient(userId, inv.client, source);
   const fields = {
     clientId: client.id, number: inv.number, amount: inv.amount, currency: inv.currency || 'USD',
     issueDate: inv.issueDate || null, dueDate, paymentUrl: inv.paymentUrl || existing?.paymentUrl || '',

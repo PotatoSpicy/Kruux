@@ -12,7 +12,7 @@ document.querySelectorAll('form[data-confirm]').forEach((form) => {
 });
 
 // Prevent double-submits (double emails).
-document.querySelectorAll('form').forEach((form) => {
+document.querySelectorAll('form:not([data-async])').forEach((form) => {
   form.addEventListener('submit', (e) => {
     if (e.defaultPrevented) return;
     setTimeout(() => form.querySelectorAll('button').forEach((b) => { b.disabled = true; }), 0);

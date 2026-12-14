@@ -1,5 +1,6 @@
 // Drafts reminder emails. Uses Claude when ANTHROPIC_API_KEY is set, otherwise solid templates.
 const { pretty, daysBetween, today } = require('./dates');
+const plans = require('./plans');
 
 const TONES = {
   warm: 'Warm and friendly, like a freelancer writing to a client they like. Light, personable, appreciative.',
@@ -133,7 +134,8 @@ function templateDraft(ctx) {
 async function draftReminder(args) {
   const ctx = buildContext(args);
   let draft, aiGenerated = false;
-  if (process.env.ANTHROPIC_API_KEY) {
+  // Claude-written drafts are a paid feature; the free plan uses the templates.
+  if (process.env.ANTHROPIC_API_KEY && plans.isPaid(args.user)) {
     try { draft = await callClaude(ctx); aiGenerated = true; }
     catch (e) { console.error('[ai] Draft failed, falling back to template:', e.message); }
   }

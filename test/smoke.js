@@ -11,11 +11,14 @@ process.env.DATA_FILE = path.join(tmp, 'db.json');
 process.env.FAKE_TODAY = '2026-12-09';
 for (const k of ['ANTHROPIC_API_KEY', 'SMTP_HOST', 'RESEND_API_KEY', 'STRIPE_SECRET_KEY', 'STRIPE_PRICE_ID']) process.env[k] = '';
 process.env.STRIPE_WEBHOOK_SECRET = 'whsec_test';
+process.env.ADMIN_PASSWORD = 'admin-test-pass';
+process.env.WAITLIST_NOTIFY = '';
 
 const app = require('../src/server');
 const db = require('../src/db');
 const billing = require('../src/billing');
 const { parseCsv } = require('../src/importer');
+const scheduler = require('../src/scheduler');
 
 let cookie = '';
 let base;
@@ -138,6 +141,160 @@ async function req(method, url, form) {
   r = await req('POST', '/login', { email: 'ryan@example.com', password: 'wrong-password' });
   assert.ok(r.text.includes('incorrect'));
   ok('wrong password rejected');
+
+  // Free plan (billing switched on): 5 open invoices, nothing automatic, paid features gated
+  process.env.STRIPE_SECRET_KEY = 'sk_test_dummy';
+  process.env.STRIPE_PRICE_ID = 'price_dummy';
+  cookie = '';
+  r = await req('POST', '/signup', { name: 'Free Person', email: 'free@example.com', password: 'password123' });
+  const freeUser = db.find('users', (u) => u.email === 'free@example.com');
+  assert.strictEqual(freeUser.plan, 'free');
+  r = await req('POST', '/invoices/import', { csv: fs.readFileSync(path.join(__dirname, '..', 'public', 'sample.csv'), 'utf8') });
+  assert.match(decodeURIComponent(r.location), /4 added/);
+  const addInv = (number) => req('POST', '/invoices', { number, amount: '100', dueDate: '2026-12-01', clientName: 'Extra Co', clientEmail: 'x@extra.example' });
+  r = await addInv('F-5');
+  assert.match(decodeURIComponent(r.location), /Invoice added/);
+  r = await addInv('F-6');
+  assert.match(decodeURIComponent(r.location), /free plan tracks up to 5/);
+  r = await req('POST', '/invoices/import', { csv: 'invoice_number,client,email,amount,due_date\nF-7,Seven,s@seven.example,10,2026-12-01\n' });
+  assert.match(decodeURIComponent(r.location), /1 not added/);
+  const freeOpen = () => db.all('invoices', (i) => i.userId === freeUser.id && i.status === 'open');
+  assert.strictEqual(freeOpen().length, 5);
+  assert.ok(!db.find('clients', (c) => c.userId === freeUser.id && c.name === 'Seven'), 'a refused invoice leaves no client behind');
+  ok('free plan stops at 5 open invoices, by hand and by CSV');
+
+  const f5 = db.find('invoices', (i) => i.userId === freeUser.id && i.number === 'F-5');
+  await req('POST', `/invoices/${f5.id}/paid`);
+  await addInv('F-6');
+  r = await req('POST', `/invoices/${f5.id}/reopen`);
+  assert.match(decodeURIComponent(r.location), /free plan tracks up to 5/);
+  ok('paying an invoice frees a slot; reopening respects the limit');
+
+  db.update('users', freeUser.id, { autoSend: true, sequence: [{ offset: 0, label: 'Custom', firmness: 5 }] });
+  const freeReminders = () => db.all('reminders', (x) => x.userId === freeUser.id);
+  await scheduler.tick();
+  assert.strictEqual(freeReminders().length, 0, 'the schedule never runs for free accounts');
+  r = await req('POST', '/run-now');
+  assert.ok(freeReminders().length > 0);
+  assert.ok(freeReminders().every((x) => x.status === 'draft'), 'free drafts wait for the user even with autoSend stored');
+  assert.ok(freeReminders().every((x) => x.stepLabel !== 'Custom'), 'free accounts use the default schedule');
+  ok('free reminders are drafted only on request, on the default schedule, never auto-sent');
+
+  const one = freeReminders()[0];
+  await req('POST', `/reminders/${one.id}/send`);
+  const freeMail = db.all('outbox', (m) => m.userId === freeUser.id);
+  assert.strictEqual(freeMail.length, 1);
+  assert.match(freeMail[0].text, /Sent with Kruux/);
+  ok('free users send one at a time, with the Kruux footer');
+
+  for (const [url, form] of [['/reminders/send-all', {}], ['/settings/sequence', { offset: '1', label: 'x', firmness: '3' }], ['/integrations/stripe', { apiKey: 'rk_test_abc' }]]) {
+    r = await req('POST', url, form);
+    assert.strictEqual(r.location.split('?')[0], '/billing', `${url} should be paid-only`);
+  }
+  await req('POST', '/settings', { name: 'Free Person', autoSend: 'on' });
+  assert.strictEqual(db.get('users', freeUser.id).autoSend, false);
+  const someClient = db.find('clients', (c) => c.userId === freeUser.id);
+  await req('POST', `/clients/${someClient.id}`, { name: someClient.name, tone: 'direct', notes: 'pays on the 15th' });
+  assert.strictEqual(db.get('clients', someClient.id).tone, 'direct');
+  assert.strictEqual(db.get('clients', someClient.id).notes, '');
+  for (const page of ['/dashboard', '/settings', '/clients', '/billing']) assert.strictEqual((await req('GET', page)).status, 200);
+  assert.match((await req('GET', '/dashboard')).text, /free plan/);
+  ok('send-all, custom schedule, sync, auto-send and client notes are paid-only');
+
+  db.update('users', freeUser.id, { plan: 'active' });
+  r = await addInv('F-8');
+  assert.match(decodeURIComponent(r.location), /Invoice added/);
+  ok('paid accounts have no invoice limit');
+  process.env.STRIPE_SECRET_KEY = '';
+  process.env.STRIPE_PRICE_ID = '';
+
+  // Waitlist: double opt-in, no duplicates, owner view
+  cookie = '';
+  const land = await req('GET', '/');
+  assert.ok(land.text.includes('Kruux') && land.text.includes('action="/waitlist"'));
+  const three = await fetch(base + '/static/three/three.module.js');
+  assert.strictEqual(three.status, 200);
+  ok('landing page has the waitlist form and three.js is served locally');
+
+  r = await req('POST', '/waitlist', { email: 'not-an-email', source: 'hero' });
+  assert.strictEqual(r.status, 400);
+  const json = async (form) => {
+    const res = await fetch(base + '/waitlist', { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form).toString() });
+    return { status: res.status, body: await res.json() };
+  };
+  let w = await json({ email: ' Maya@Studio.com ', source: 'hero' });
+  assert.strictEqual(w.status, 200); assert.strictEqual(w.body.ok, true);
+  w = await json({ email: 'maya@studio.com', source: 'footer' });
+  assert.strictEqual(w.status, 200);
+  assert.strictEqual(db.all('waitlist').length, 1, 'same email twice should not duplicate');
+  const mails = db.all('outbox', (m) => m.to === 'maya@studio.com');
+  assert.strictEqual(mails.length, 1, 'confirmation resend is throttled');
+  const entry = db.all('waitlist')[0];
+  assert.ok(mails[0].text.includes(`/waitlist/confirm/${entry.token}`));
+  await json({ email: 'bot@spam.com', company: 'Acme' });
+  assert.strictEqual(db.all('waitlist').length, 1, 'honeypot submissions are dropped');
+  ok('waitlist signup validates, dedupes, throttles resends and drops bots');
+
+  r = await req('GET', `/waitlist/confirm/${entry.token}`);
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(db.all('waitlist')[0].confirmed, false, 'GET must not confirm (link scanners)');
+  r = await req('POST', `/waitlist/confirm/${entry.token}`);
+  assert.ok(r.text.includes('on the list'));
+  assert.strictEqual(db.all('waitlist')[0].confirmed, true);
+  assert.strictEqual((await req('POST', '/waitlist/confirm/bogus-token-that-is-long-enough')).status, 404);
+  ok('confirmation needs a button press and a valid token');
+
+  assert.strictEqual((await fetch(base + '/admin/waitlist')).status, 401);
+  const auth = { authorization: 'Basic ' + Buffer.from('owner:admin-test-pass').toString('base64') };
+  const admin = await fetch(base + '/admin/waitlist', { headers: auth });
+  assert.ok((await admin.text()).includes('maya@studio.com'));
+  const csv = await (await fetch(base + '/admin/waitlist.csv', { headers: auth })).text();
+  assert.match(csv, /^email,confirmed/); assert.match(csv, /maya@studio\.com,yes/);
+  ok('owner view and CSV export sit behind ADMIN_PASSWORD');
+
+  await req('POST', `/waitlist/leave/${entry.token}`);
+  assert.strictEqual(db.all('waitlist').length, 0);
+  ok('leaving the waitlist deletes the address');
+
+  // Landing-only deployment: just the landing page, waitlist and owner view
+  process.env.LANDING_ONLY = 'true';
+  cookie = '';
+  await req('POST', '/login', { email: 'ryan@example.com', password: 'password123' }); // 404s, so no session
+  const home = await req('GET', '/');
+  assert.strictEqual(home.status, 200);
+  assert.ok(!home.text.includes('href="/login"'), 'no Log in link on a landing-only site');
+  assert.ok(home.text.includes('og:title') && home.text.includes('name="description"'));
+  for (const [m, u] of [['GET', '/login'], ['GET', '/signup'], ['POST', '/signup'], ['GET', '/dashboard'], ['GET', '/invoices'], ['GET', '/settings'], ['POST', '/billing/webhook'], ['GET', '/integrations/xero/connect']]) {
+    assert.strictEqual((await req(m, u)).status, 404, `${m} ${u} should be off`);
+  }
+  for (const u of ['/privacy', '/healthz', '/robots.txt', '/static/landing.js', '/static/three/three.module.js']) assert.strictEqual((await req('GET', u)).status, 200, u);
+  assert.strictEqual((await fetch(base + '/admin/waitlist', { headers: auth })).status, 200);
+  ok('landing-only mode serves the landing page, waitlist, privacy and owner view, and nothing else');
+
+  // Behind a host's proxy, visitors are told apart by X-Forwarded-For, so one busy proxy doesn't block everyone.
+  app.set('trust proxy', 1);
+  for (let i = 0; i < 8; i++) {
+    const res = await fetch(base + '/waitlist', { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': `203.0.113.${i}` }, body: `email=person${i}%40example.com` });
+    assert.strictEqual(res.status, 200, `visitor ${i} should not be rate limited`);
+  }
+  let last;
+  for (let i = 0; i < 7; i++) last = await fetch(base + '/waitlist', { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': '198.51.100.9' }, body: `email=spam${i}%40example.com` });
+  assert.strictEqual(last.status, 429);
+  ok('rate limit is per visitor behind a proxy');
+  app.set('trust proxy', 0);
+  delete process.env.LANDING_ONLY;
+
+  const config = require('../src/config');
+  const saved = { ...process.env };
+  Object.assign(process.env, { BASE_URL: 'http://localhost:3000', EMAIL_FROM: '' });
+  let chk = config.productionCheck({ emailMode: 'preview' });
+  assert.strictEqual(chk.errors.length, 3);
+  Object.assign(process.env, { BASE_URL: 'https://kruux.example', EMAIL_FROM: 'hello@kruux.example', ADMIN_PASSWORD: 'x', DATA_FILE: '/data/db.json', WAITLIST_NOTIFY: 'me@kruux.example' });
+  chk = config.productionCheck({ emailMode: 'resend' });
+  assert.deepStrictEqual(chk, { errors: [], warnings: [] });
+  for (const k of ['BASE_URL', 'EMAIL_FROM', 'WAITLIST_NOTIFY']) if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+  process.env.ADMIN_PASSWORD = saved.ADMIN_PASSWORD; process.env.DATA_FILE = saved.DATA_FILE;
+  ok('production start refuses a setup that would lose confirmation emails');
 
   server.close();
   console.log('\nAll smoke tests passed.');

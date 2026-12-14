@@ -5,7 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const FILE = process.env.DATA_FILE || path.join(__dirname, '..', 'data', 'db.json');
-const TABLES = ['users', 'sessions', 'clients', 'invoices', 'reminders', 'connections', 'outbox'];
+const TABLES = ['users', 'sessions', 'clients', 'invoices', 'reminders', 'connections', 'outbox', 'waitlist'];
 
 let data = {};
 let saveQueued = false;
