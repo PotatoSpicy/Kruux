@@ -48,7 +48,7 @@ p { margin: 0 0 0.75em; }
 .skip { position: absolute; left: -999px; } .skip:focus { left: 12px; top: 12px; background: var(--sheet); padding: 8px 12px; z-index: 10; }
 
 /* ---------- Wordmark ---------- */
-.wordmark { font-weight: 850; font-size: 1.5rem; font-variation-settings: "wdth" 125; letter-spacing: -0.02em; color: var(--ink); text-decoration: none; }
+.wordmark { display: inline-flex; align-items: center; gap: 10px; font-weight: 850; font-size: 1.5rem; font-variation-settings: "wdth" 125; letter-spacing: -0.02em; color: var(--ink); text-decoration: none; }
 
 /* ---------- Buttons ---------- */
 .btn { display: inline-flex; align-items: center; gap: 0.4em; font: 600 var(--t-m)/1 var(--sans); font-variation-settings: "wdth" 100;

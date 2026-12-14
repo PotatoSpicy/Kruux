@@ -125,7 +125,7 @@ function head(title, { description = '', social = false, jsonLd = null, noindex 
   const og = social ? `<meta property="og:type" content="website"><meta property="og:site_name" content="Kruux"><meta property="og:title" content="Kruux: ${esc(title)}"><meta property="og:description" content="${esc(description)}">${base ? `<meta property="og:url" content="${esc(base)}/"><link rel="canonical" href="${esc(base)}/">` : ''}${base ? `<meta property="og:image" content="${esc(base)}/static/og.jpg"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="Kruux: Stop chasing late invoices.">` : ''}<meta name="twitter:card" content="${base ? 'summary_large_image' : 'summary'}"><meta name="theme-color" content="#1f2ab0">` : '';
   const ld = jsonLd ? `<script type="application/ld+json">${json(jsonLd)}</script>` : '';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${esc(title)} | Kruux</title>${meta}${og}${ld}${FONTS}<link rel="icon" href="/static/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/style.css"></head>`;
+<title>${esc(title)} | Kruux</title>${meta}${og}${ld}${FONTS}<link rel="icon" href="/static/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/static/brand/apple-touch-icon.png"><link rel="stylesheet" href="/static/style.css"></head>`;
 }
 
 function flashes(msg, err) {
@@ -140,7 +140,7 @@ function layout({ title, user, body, msg, err, banner = '', active = '' }) {
   return `${head(title, { noindex: true })}<body class="app">
 <a class="skip" href="#main">Skip to content</a>
 <header class="masthead">
-  <a class="wordmark" href="/dashboard">Kruux</a>
+  <a class="wordmark" href="/dashboard"><img src="/static/brand/mark.svg" alt="" width="28" height="28">Kruux</a>
   <div class="account"><a href="/billing"${active === 'billing' ? ' aria-current="page"' : ''}>Billing</a>
   <form method="post" action="/logout"><button class="linkish">Log out</button></form></div>
   <nav class="tabs" aria-label="Main">${tabs}</nav>
@@ -152,7 +152,7 @@ function layout({ title, user, body, msg, err, banner = '', active = '' }) {
 function publicLayout({ title, body, msg, err, bodyClass = '', scripts = '', meta = {} }) {
   const nav = config.landingOnly() ? '' : '<nav class="pub-nav" aria-label="Main"><a href="/payment-reminder-email-templates">Email templates</a><a href="/login">Log in</a><a class="btn btn-small" href="/signup">Start free</a></nav>';
   return `${head(title, meta)}<body class="public ${bodyClass}">
-<header class="pub-head"><a class="wordmark" href="/">Kruux</a>${nav}</header>
+<header class="pub-head"><a class="wordmark" href="/"><img src="/static/brand/mark.svg" alt="" width="30" height="30">Kruux</a>${nav}</header>
 ${flashes(msg, err)}${body}
 <footer class="pub-foot"><span>Kruux chases late invoices for freelancers and small agencies.</span><span class="pub-foot-links"><a href="/privacy">Privacy</a><a href="/#join">Join the waitlist</a></span></footer>
 <script src="/static/app.js"></script>${scripts}</body></html>`;

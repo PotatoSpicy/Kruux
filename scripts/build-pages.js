@@ -50,6 +50,7 @@ fs.writeFileSync(path.join(out, 'privacy.html'), relative(V.privacyPage({ static
 fs.writeFileSync(path.join(out, '404.html'), relative(V.errorPage(null, 404, 'That page does not exist.')).replaceAll('"./', `"${SITE_URL}`));
 
 for (const f of ['style.css', 'app.js', 'favicon.svg', 'og.jpg']) fs.copyFileSync(path.join(root, 'public', f), path.join(out, 'static', f));
+fs.cpSync(path.join(root, 'public', 'brand'), path.join(out, 'static', 'brand'), { recursive: true });
 
 // One minified file with only the parts of three.js the background uses (about a third of the full library).
 require('esbuild').buildSync({
