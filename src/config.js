@@ -20,7 +20,8 @@ function productionCheck({ emailMode }) {
   if (emailMode === 'preview') errors.push('No email provider is set. Set RESEND_API_KEY (or SMTP_HOST and friends), or confirmation emails will never be sent.');
   if (!process.env.EMAIL_FROM) errors.push('EMAIL_FROM must be an address on a domain you have verified with your email provider.');
   if (!process.env.ADMIN_PASSWORD) warnings.push('ADMIN_PASSWORD is not set, so /admin/waitlist is off and you can only read sign-ups from the data file.');
-  if (!process.env.DATA_FILE) warnings.push('DATA_FILE is not set. Point it at a persistent disk (for example /data/db.json) or sign-ups are lost on redeploy.');
+  if (!process.env.DATA_FILE) warnings.push('DATA_FILE is not set. Point it at a persistent disk (for example /data/kruux.db) or sign-ups are lost on redeploy.');
+  if (!landingOnly() && !process.env.ENCRYPTION_KEY) warnings.push('ENCRYPTION_KEY is not set, so a key file was generated next to the data file. Set ENCRYPTION_KEY (64 hex characters) so stored API keys survive a move.');
   if (!process.env.WAITLIST_NOTIFY) warnings.push('WAITLIST_NOTIFY is not set, so you won’t get an email when someone confirms.');
   return { errors, warnings };
 }

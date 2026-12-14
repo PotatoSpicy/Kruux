@@ -55,7 +55,7 @@ GitHub Pages can't run the Node server, so this version of the landing page is s
 | `WAITLIST_NOTIFY` | Your own email, to hear about each confirmed sign-up |
 | `EMAIL_REPLY_TO` | Optional: where replies to the confirmation email go |
 
-The Dockerfile already sets `NODE_ENV=production`, `LANDING_ONLY=true` and `DATA_FILE=/data/db.json`. Without Docker, set those three yourself and run `npm ci --omit=dev && npm start`.
+The Dockerfile already sets `NODE_ENV=production`, `LANDING_ONLY=true` and `DATA_FILE=/data/kruux.db`. Without Docker, set those three yourself and run `npm ci --omit=dev && npm start`.
 
 In production the server **refuses to start** if `BASE_URL` isn't https, no email provider is set, or `EMAIL_FROM` is missing, and the log says which. It also warns about a missing `ADMIN_PASSWORD`, `DATA_FILE` or `WAITLIST_NOTIFY`.
 
@@ -64,7 +64,7 @@ In production the server **refuses to start** if `BASE_URL` isn't https, no emai
 Notes:
 - The app expects one proxy in front of it (true on Render, Railway and Fly) so it can rate-limit by visitor. If you put another proxy or CDN in front, set `TRUST_PROXY` to the number of proxies.
 - Sign-ups are stored in one JSON file. That's fine for a waitlist on a single server; don't run more than one instance against the same disk.
-- Back up `/data/db.json` now and then, or download the CSV.
+- Back up `/data/kruux.db` now and then, or download the CSV.
 - Read `/privacy` before launch and adjust it if your setup differs (for example, if you add analytics).
 
 ## Waitlist (validating demand before launch)
@@ -115,6 +115,22 @@ The default sequence is: 3 days before due, then 1, 7, 14 and 30 days after. Use
 - Reminders are matched to steps by their timing (days from due), so editing the sequence never stalls or repeats a reminder.
 - "Today" is the user's own calendar day. The time zone is taken from the browser at sign-up and can be changed under Settings.
 
+## Getting paid faster
+
+- **Client page.** Each reminder links to a private page for that invoice (`/p/<token>`). The client sees the amount and how to pay (the invoice's payment link, or the payment instructions from Settings). They can answer in one click: **I've already paid** (reminders pause and you're asked to confirm), **I'll pay by…** (reminders hold until the day after that date, up to 60 days out), or **send a message** (reminders pause). You get an email for each answer and it shows on the dashboard. Invoices that already have a payment link keep the direct link in the email too.
+- **Cash panel** on the dashboard: unpaid amounts by how late they are, money expected in the next 7 days (including promised dates), totals paid after a Kruux reminder, and average days late.
+- **Auto tone.** New clients start on *Auto*: warm until there's history, then warm, neutral or direct depending on how late that client usually pays. The Clients page shows each client's average and what Auto would pick.
+- **Late fees.** Off by default. Turn it on under Settings only if your terms include one; it's mentioned only on firm steps (4 and 5) of overdue invoices.
+- **Monday summary.** A weekly email with what's owed, what came in, what clients said, and what's waiting for review. On by default; switch it off under Settings.
+- **CSV export** of invoices (with days late and paid dates) and of reminders.
+- **Bounces.** With `RESEND_WEBHOOK_SECRET` set and a Resend webhook pointed at `{BASE_URL}/webhooks/email`, a bounced or spam-flagged address is flagged on the client and its reminders stop until the address changes.
+
+## Data and security
+
+- Data lives in SQLite (`data/kruux.db`, using Node's built-in `node:sqlite`, so nothing native to install). Each change is written straight away. An existing `data/db.json` is moved in automatically on first start. On Node versions without `node:sqlite`, or with a `DATA_FILE` ending in `.json`, the original JSON file store is used.
+- Stripe keys and OAuth tokens are encrypted on disk with AES-256-GCM. Set `ENCRYPTION_KEY` in production; locally a key is generated into `data/.encryption-key`. Keep it backed up: without it, stored keys can't be read and users have to reconnect.
+- Password reset by email (one-time link, valid one hour), and rate limits on log-in, sign-up and reset requests.
+
 ## Steps that need a human
 
 1. **Email domain**: sign up at Resend (or any SMTP provider) and verify your sending domain (SPF/DKIM/DMARC). Then set `RESEND_API_KEY` (or `SMTP_*`) and `EMAIL_FROM`.
@@ -123,15 +139,15 @@ The default sequence is: 3 days before due, then 1, 7, 14 and 30 days after. Use
 4. **Stripe (customer invoices)**: no app registration is needed. Each user pastes a *restricted* key with read access to Invoices and Customers. An upgrade path is Stripe Connect OAuth.
 5. **Stripe (your $24.99/mo billing)**: create a $24.99/month recurring price and set `STRIPE_SECRET_KEY` and `STRIPE_PRICE_ID`. Then add a webhook to `{BASE_URL}/billing/webhook` for `checkout.session.completed` and `customer.subscription.*` events, and set `STRIPE_WEBHOOK_SECRET`. Enable the Customer Portal in Stripe settings.
 6. **Deploy**: any Node host with a persistent disk works (Render, Railway, Fly.io, a VPS). Set `NODE_ENV=production` and an `https://` `BASE_URL`.
-7. **Search**: `BASE_URL` also drives canonical URLs, the social preview image (`public/og.png`) and the sitemap, so set it before launch. Then add the site to Google Search Console and Bing Webmaster Tools and submit `{BASE_URL}/sitemap.xml`.
+7. **Search**: `BASE_URL` also drives canonical URLs, the social preview image (`public/og.jpg`) and the sitemap, so set it before launch. Then add the site to Google Search Console and Bing Webmaster Tools and submit `{BASE_URL}/sitemap.xml`.
 
 ## Before real customers: production checklist
 
-- **Database**: `data/db.json` is fine for testing and a handful of users. Move to Postgres or Supabase before launch. All access goes through `src/db.js`, so that is the only file to swap.
-- **Encrypt OAuth tokens and Stripe keys** at rest. They are stored in plain text in the JSON file today.
-- Add password reset, email verification and rate limiting on login.
-- Add an unsubscribe/"stop reminders" footer, and check the email rules (CAN-SPAM, GDPR) for your market.
-- Add bounce handling (Resend and Postmark webhooks) so failed addresses get flagged on the client.
+- **Database**: SQLite on one server is fine for a good few hundred users. Move to Postgres when you need more than one server; all access goes through `src/db.js`.
+- Set `ENCRYPTION_KEY` and back it up.
+- Add email verification at sign-up.
+- Check the email rules (CAN-SPAM, GDPR) for your market. Reminders about an invoice are transactional, and the client page lets a client stop them by answering.
+- Bounce handling covers Resend. Add a Postmark or SMTP equivalent if you use those.
 - Test the Xero and QuickBooks syncs against sandbox companies. That code follows their documented APIs but has not been run against live accounts yet.
 
 ## Project layout
@@ -149,6 +165,13 @@ scripts/build-pages.js  static landing page for GitHub Pages → dist/
 supabase/kruux_waitlist.sql  waitlist table for the static page
 src/waitlist.js      landing-page waitlist: double opt-in, owner view, CSV
 src/views.js         server-rendered HTML
+src/db.js            SQLite store (JSON fallback), secrets encrypted at rest
+src/portal.js        the client's invoice page and their one-click answers
+src/insights.js      aging, days late, expected cash, auto tone
+src/digest.js        the Monday summary email
+src/account.js       password reset and log-in rate limits
+src/email-events.js  Resend bounce/complaint webhook
+public/brand/        logo files (see public/brand/README.md)
 public/landing.js    three.js background + waitlist form (three is served from node_modules)
-test/smoke.js        end-to-end test
+test/                smoke.js (end to end), store.js (database), features.js (getting-paid features)
 ```

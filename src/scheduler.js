@@ -5,6 +5,7 @@ const { draftReminder } = require('./ai');
 const { sendReminder, MAX_ATTEMPTS } = require('./mailer');
 const plans = require('./plans');
 const integrations = require('./integrations');
+const digest = require('./digest');
 
 const { DEFAULT_SEQUENCE } = plans;
 
@@ -27,20 +28,28 @@ function reminderOffset(r, seq) {
 }
 
 // Failed sends don't count as done: they are retried, or superseded by a later step.
-const counts = (r) => r.status !== 'failed';
+// Drafts dropped because the client answered (promised a date, said it's paid) don't count either:
+// once the hold ends, that step is written again.
+const counts = (r) => r.status !== 'failed' && !r.heldByClient;
 
 function nextStepDate(user, inv) {
   const seq = plans.sequenceFor(user);
   const done = db.all('reminders', (r) => r.invoiceId === inv.id && counts(r)).map((r) => reminderOffset(r, seq));
   const maxDone = done.length ? Math.max(...done) : -Infinity;
   const next = seq.find((s) => s.offset > maxDone && addDays(inv.dueDate, s.offset) > today());
-  return next ? { date: addDays(inv.dueDate, next.offset), label: next.label } : null;
+  if (!next) return null;
+  let date = addDays(inv.dueDate, next.offset);
+  // A promised payment date pushes the next reminder to the day after it.
+  if (inv.promisedDate && inv.promisedDate >= date) date = addDays(inv.promisedDate, 1);
+  return { date, label: next.label };
 }
 
 async function processInvoice(user, inv) {
   if (inv.status !== 'open' || inv.paused) return null;
+  // The client promised a date on their invoice page: hold until the day after it.
+  if (inv.promisedDate && inv.promisedDate >= today()) return null;
   const client = db.get('clients', inv.clientId);
-  if (!client || client.paused || !client.email) return null;
+  if (!client || client.paused || !client.email || client.bounced) return null;
   const seq = plans.sequenceFor(user);
   const idx = currentStep(seq, inv.dueDate);
   if (idx < 0) return null;
@@ -108,6 +117,10 @@ async function tick() {
   try {
     // The schedule is the paid plan's automatic follow-up; free accounts are skipped.
     for (const user of db.all('users', plans.isPaid)) await runForUser(user);
+    // The Monday summary goes to everyone who hasn't switched it off, free plan included.
+    for (const user of db.all('users', (u) => u.weeklyDigest !== false)) {
+      try { await withTz(user.timezone, () => digest.maybeSend(user)); } catch (e) { console.error('[digest]', e.message); }
+    }
   } finally {
     running = false;
   }

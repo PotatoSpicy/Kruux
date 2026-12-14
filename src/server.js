@@ -16,6 +16,9 @@ const waitlist = require('./waitlist');
 const plans = require('./plans');
 const config = require('./config');
 const { landingDemo } = require('./demo');
+const insights = require('./insights');
+const portal = require('./portal');
+const { toCsv } = require('./export');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -43,6 +46,7 @@ app.get('/robots.txt', (req, res) => {
   res.type('text/plain').send(`User-agent: *\n${app.map((p) => `Disallow: ${p}`).join('\n')}\n\nSitemap: ${base}/sitemap.xml\n`);
 });
 app.post('/billing/webhook', express.raw({ type: 'application/json' }), billing.webhook);
+app.post('/webhooks/email', express.raw({ type: '*/*', limit: '1mb' }), require('./email-events').handle);
 app.use(express.urlencoded({ extended: false, limit: '5mb' }));
 app.use('/static', express.static(path.join(__dirname, '..', 'public'), { maxAge: config.isProduction() ? '1d' : 0 }));
 // three.js for the landing-page background, served from our own origin (no CDN).
@@ -70,6 +74,8 @@ app.use((req, res, next) => {
 });
 
 app.use(waitlist);
+app.use(require('./account'));
+app.use(require('./portal').router);
 
 const requireUser = (req, res, next) => (req.user ? next() : res.redirect('/login'));
 const back = (res, to, msg, isErr = false) => res.redirect(`${to}${to.includes('?') ? '&' : '?'}${isErr ? 'err' : 'msg'}=${encodeURIComponent(msg)}`);
@@ -177,11 +183,20 @@ app.get('/dashboard', requireUser, (req, res) => {
     const when = days > 0 ? `${days} days overdue` : days === 0 ? 'due today' : `due in ${-days} days`;
     return { days, amount: i.amount, state, href: `/invoices/${i.id}`, title: `${clientName(i.clientId)}, ${i.number}: ${money(i.amount, i.currency)}, ${when}` };
   });
+  const events = db.all('events', (e) => e.userId === u.id && !e.seen && e.kind !== 'viewed')
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 10)
+    .map((e) => ({ ...e, clientName: clientName(e.clientId), invoiceNumber: db.get('invoices', e.invoiceId)?.number || '' }));
   res.send(V.dashboard({
     paid: plans.isPaid(u), user: u, drafts, upcoming, recent, points, sequence: plans.sequenceFor(u),
+    events, aging: insights.aging(u.id), expected: insights.expected(u.id, 7), overview: insights.overview(u.id),
     emailMode: emailMode(), banner: planBanner(u), ...flash(req),
     summary: { cur, outstandingN: total(open), overdueN: total(open.filter((i) => i.dueDate < today())), openCount: open.length, recoveredN: total(recovered) },
   }));
+});
+
+app.post('/events/seen', requireUser, (req, res) => {
+  for (const e of db.all('events', (x) => x.userId === req.user.id && !x.seen)) db.update('events', e.id, { seen: true });
+  back(res, '/dashboard', 'Cleared.');
 });
 
 app.post('/run-now', requireUser, async (req, res) => {
@@ -253,24 +268,28 @@ app.get('/invoices/:id', requireUser, (req, res) => {
     days, amount: 1, href: `/invoices/${inv.id}`, title: `${inv.number} today`,
     state: inv.paused ? 'paused' : reminders.some((r) => r.status === 'draft') ? 'draft' : days > 0 ? 'overdue' : 'upcoming',
   } : null;
-  res.send(V.invoiceDetail({ user: req.user, inv, client: db.get('clients', inv.clientId), reminders, sequence, stepStates, point, next, ...flash(req) }));
+  const events = db.all('events', (e) => e.invoiceId === inv.id).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const clientUrl = inv.status === 'open' && req.user.clientPage !== false ? portal.urlFor(inv) : '';
+  res.send(V.invoiceDetail({ user: req.user, inv, client: db.get('clients', inv.clientId), reminders, sequence, stepStates, point, next, events, clientUrl, ...flash(req) }));
 });
 
 app.post('/invoices/:id/paid', requireUser, (req, res) => {
   const inv = own('invoices', req);
-  db.update('invoices', inv.id, { status: 'paid', paidAt: new Date().toISOString(), closedNote: 'Marked paid' });
+  const paidOn = normalizeDate(req.body?.paidOn);
+  const paidAt = paidOn && paidOn <= today() ? `${paidOn}T12:00:00.000Z` : new Date().toISOString();
+  db.update('invoices', inv.id, { status: 'paid', paidAt, closedNote: 'Marked paid', clientSaysPaidAt: null, paused: false });
   for (const r of db.all('reminders', (x) => x.invoiceId === inv.id && x.status === 'draft')) db.update('reminders', r.id, { status: 'skipped', error: 'Invoice paid' });
   back(res, `/invoices/${inv.id}`, 'Marked as paid. Reminders stopped.');
 });
 app.post('/invoices/:id/reopen', requireUser, (req, res) => {
   const inv = own('invoices', req);
   if (inv.status !== 'open' && !plans.hasRoomForOpenInvoice(req.user.id)) return back(res, `/invoices/${inv.id}`, plans.LIMIT_MESSAGE, true);
-  db.update('invoices', inv.id, { status: 'open', paidAt: null, closedNote: null });
+  db.update('invoices', inv.id, { status: 'open', paidAt: null, closedNote: null, clientSaysPaidAt: null });
   back(res, `/invoices/${inv.id}`, 'Invoice reopened.');
 });
 app.post('/invoices/:id/pause', requireUser, (req, res) => {
   const inv = own('invoices', req);
-  db.update('invoices', inv.id, { paused: !inv.paused });
+  db.update('invoices', inv.id, { paused: !inv.paused, ...(inv.paused ? { clientSaysPaidAt: null } : {}) });
   back(res, `/invoices/${inv.id}`, inv.paused ? 'Reminders resumed.' : 'Reminders paused for this invoice.');
 });
 app.post('/invoices/:id/link', requireUser, (req, res) => {
@@ -281,6 +300,7 @@ app.post('/invoices/:id/link', requireUser, (req, res) => {
 app.post('/invoices/:id/delete', requireUser, (req, res) => {
   const inv = own('invoices', req);
   db.remove('reminders', (r) => r.invoiceId === inv.id);
+  db.remove('events', (e) => e.invoiceId === inv.id);
   db.remove('invoices', (i) => i.id === inv.id);
   back(res, '/invoices', `Invoice ${inv.number} deleted.`);
 });
@@ -297,11 +317,33 @@ app.post('/invoices/:id/draft-now', requireUser, async (req, res) => {
   res.redirect(`/reminders/${r.id}`);
 });
 
+// ---------------- Exports ----------------
+app.get('/export/invoices.csv', requireUser, (req, res) => {
+  const rows = db.all('invoices', (i) => i.userId === req.user.id).sort((a, b) => a.dueDate.localeCompare(b.dueDate)).map((i) => {
+    const c = db.get('clients', i.clientId) || {};
+    const sent = db.all('reminders', (r) => r.invoiceId === i.id && r.status === 'sent');
+    return {
+      invoice_number: i.number, client: c.name, email: c.email, amount: i.amount, currency: i.currency, issue_date: i.issueDate || '', due_date: i.dueDate,
+      status: i.status, days_overdue: i.status === 'open' ? Math.max(0, daysBetween(i.dueDate, today())) : '', paid_on: (i.paidAt || '').slice(0, 10),
+      days_late_when_paid: i.paidAt ? daysBetween(i.dueDate, i.paidAt.slice(0, 10)) : '', reminders_sent: sent.length,
+      client_promised: i.promisedDate || '', source: i.source, payment_link: i.paymentUrl || '',
+    };
+  });
+  res.attachment(`kruux-invoices-${today()}.csv`).type('text/csv').send(toCsv(rows));
+});
+app.get('/export/reminders.csv', requireUser, (req, res) => {
+  const rows = db.all('reminders', (r) => r.userId === req.user.id).sort((a, b) => a.createdAt.localeCompare(b.createdAt)).map((r) => {
+    const i = db.get('invoices', r.invoiceId) || {};
+    return { invoice_number: i.number, client: db.get('clients', r.clientId)?.name || '', step: r.stepLabel, status: r.status, sent_at: r.sentAt || '', subject: r.subject, delivery: r.delivery || '', error: r.error || '' };
+  });
+  res.attachment(`kruux-reminders-${today()}.csv`).type('text/csv').send(toCsv(rows));
+});
+
 // ---------------- Clients ----------------
 app.get('/clients', requireUser, (req, res) => {
   const clients = db.all('clients', (c) => c.userId === req.user.id).sort((a, b) => a.name.localeCompare(b.name)).map((c) => {
     const open = db.all('invoices', (i) => i.clientId === c.id && i.status === 'open');
-    return { ...c, openCount: open.length, openTotalN: open.reduce((a, i) => a + i.amount, 0), cur: open[0]?.currency || 'USD' };
+    return { ...c, openCount: open.length, openTotalN: open.reduce((a, i) => a + i.amount, 0), cur: open[0]?.currency || 'USD', history: insights.paymentHistory(c.id), auto: insights.autoTone(c.id) };
   });
   res.send(V.clientsPage({ paid: plans.isPaid(req.user), user: req.user, clients, tones: TONES, ...flash(req) }));
 });
@@ -310,7 +352,9 @@ app.post('/clients/:id', requireUser, (req, res) => {
   const b = req.body;
   db.update('clients', c.id, {
     name: String(b.name || c.name).trim(), email: String(b.email || '').trim().toLowerCase(), contactName: String(b.contactName || '').trim(),
-    tone: TONES[b.tone] ? b.tone : 'warm', paused: b.paused === 'on',
+    tone: TONES[b.tone] || b.tone === 'auto' ? b.tone : 'warm', paused: b.paused === 'on',
+    // A new address clears an earlier bounce.
+    ...(c.bounced && String(b.email || '').trim().toLowerCase() !== c.bouncedEmail ? { bounced: false, bounceReason: null } : {}),
     // Notes feed the Claude-written drafts, a paid feature; free accounts keep whatever was saved before.
     notes: plans.isPaid(req.user) ? String(b.notes || '').slice(0, 1000) : c.notes,
   });
@@ -383,6 +427,19 @@ app.post('/settings', requireUser, (req, res) => {
     ...(b.timezone !== undefined ? { timezone: validTz(s(b.timezone, 80)) || '' } : {}),
   });
   back(res, '/settings', 'Settings saved.');
+});
+
+app.post('/settings/payments', requireUser, (req, res) => {
+  const b = req.body;
+  const kind = b.lateFeeKind === 'flat' ? 'flat' : 'percent';
+  const value = parseAmount(b.lateFeeValue);
+  db.update('users', req.user.id, {
+    paymentInstructions: String(b.paymentInstructions || '').trim().slice(0, 1000),
+    clientPage: b.clientPage === 'on',
+    weeklyDigest: b.weeklyDigest === 'on',
+    lateFee: b.lateFeeOn === 'on' && value > 0 ? { kind, value: Math.min(value, kind === 'flat' ? 1e6 : 25) } : null,
+  });
+  back(res, '/settings#payments', 'Saved.');
 });
 
 app.post('/settings/sequence', requireUser, (req, res) => {
@@ -487,7 +544,7 @@ if (require.main === module) {
   }
   app.listen(PORT, () => {
     console.log(`Kruux ${config.landingOnly() ? 'landing page (waitlist only)' : 'app'} running on port ${PORT}`);
-    console.log(`Email: ${emailMode()} · Data: ${process.env.DATA_FILE || 'data/db.json'}${config.landingOnly() ? '' : ` · AI drafting: ${process.env.ANTHROPIC_API_KEY ? 'Claude' : 'templates'} · Billing: ${billing.enabled() ? 'on' : 'off'}`}`);
+    console.log(`Email: ${emailMode()} · Data: ${db.file} (${db.kind})${config.landingOnly() ? '' : ` · AI drafting: ${process.env.ANTHROPIC_API_KEY ? 'Claude' : 'templates'} · Billing: ${billing.enabled() ? 'on' : 'off'}`}`);
     // The reminder schedule belongs to the app; a landing-only site has nothing to chase.
     if (!config.landingOnly()) scheduler.start();
   });

@@ -69,7 +69,7 @@ function upsertClient(userId, c, source = 'csv') {
   }
   return db.insert('clients', {
     userId, name: c.name || c.email || 'Unnamed client', email: c.email || '', contactName: c.contactName || '',
-    tone: 'warm', notes: '', paused: false, source, externalId: c.externalId || null,
+    tone: 'auto', notes: '', paused: false, source, externalId: c.externalId || null,
   });
 }
 

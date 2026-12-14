@@ -7,7 +7,8 @@ const assert = require('assert');
 const crypto = require('crypto');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'chaser-'));
-process.env.DATA_FILE = path.join(tmp, 'db.json');
+process.env.DATA_FILE = path.join(tmp, process.env.TEST_JSON_DB ? 'db.json' : 'kruux.db');
+process.env.ENCRYPTION_KEY = 'test-encryption-key';
 process.env.FAKE_TODAY = '2026-12-09';
 for (const k of ['ANTHROPIC_API_KEY', 'SMTP_HOST', 'RESEND_API_KEY', 'STRIPE_SECRET_KEY', 'STRIPE_PRICE_ID']) process.env[k] = '';
 process.env.STRIPE_WEBHOOK_SECRET = 'whsec_test';

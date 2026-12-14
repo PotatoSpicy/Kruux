@@ -4,7 +4,7 @@ WORKDIR /app
 ENV NODE_ENV=production \
     LANDING_ONLY=true \
     PORT=3000 \
-    DATA_FILE=/data/db.json
+    DATA_FILE=/data/kruux.db
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY src ./src

@@ -1,6 +1,7 @@
 // Server-rendered HTML views. Every dynamic value goes through esc().
 const { pretty, daysBetween, today } = require('./dates');
 const { money } = require('./ai');
+const { describeLate } = require('./insights');
 const config = require('./config');
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -425,6 +426,7 @@ function authForm(kind, { err, email = '' } = {}) {
   <input type="hidden" name="timezone" data-detect-tz>
   <button class="btn">${signup ? 'Create account' : 'Log in'}</button>
 </form>
+${signup ? '' : '<p class="quiet"><a href="/forgot">Forgot your password?</a></p>'}
 <p class="quiet">${signup ? 'Already have an account? <a href="/login">Log in</a>' : 'New to Kruux? <a href="/signup">Create an account</a>'}</p>
 </section>`,
   });
@@ -433,7 +435,38 @@ function authForm(kind, { err, email = '' } = {}) {
 // ---------------------------------------------------------------------------
 // App pages
 // ---------------------------------------------------------------------------
-function dashboard({ paid, user, summary, sequence, points, drafts: allDrafts, upcoming, recent, emailMode, banner, msg, err }) {
+function eventText(e) {
+  switch (e.kind) {
+    case 'paid_claim': return `Says it's paid${e.note ? `: "${e.note}"` : ''}. Reminders paused until you confirm.`;
+    case 'promise': return `Will pay by ${pretty(e.date)}${e.note ? `: "${e.note}"` : ''}. Reminders wait until then.`;
+    case 'question': return `Asked: "${e.note}". Reminders paused.`;
+    case 'bounce': return `Email bounced (${e.note}). Update their address on the Clients page.`;
+    case 'viewed': return 'Opened the invoice page.';
+    default: return e.kind;
+  }
+}
+
+// Aging bar, money expected this week, and how reminders are paying off.
+function cashPanel({ aging, expected, overview }) {
+  const max = Math.max(...aging.rows.map((r) => r.amount), 1);
+  const bars = aging.rows.map((r) => `<li class="age age-${r.key}"><span class="age-label">${esc(r.label)}</span>
+    <span class="age-bar" aria-hidden="true"><span style="width:${Math.max(r.amount ? 3 : 0, Math.round((r.amount / max) * 100))}%"></span></span>
+    <span class="age-n">${fig(r.amount, aging.cur)} <span class="quiet">${r.count}</span></span></li>`).join('');
+  const exp = expected.promisedN + expected.dueN;
+  return `<section class="cash" aria-labelledby="cash-h">
+  <h2 id="cash-h">Cash</h2>
+  <div class="cash-cols">
+    <div><h3>How late your unpaid invoices are</h3><ul class="ages">${bars}</ul></div>
+    <dl class="tally cash-tally">
+      <div><dt>Expected in the next 7 days</dt><dd class="fig">${esc(money(exp, expected.cur))}</dd>${expected.promisedN ? `<dd class="quiet small">${esc(money(expected.promisedN, expected.cur))} promised by clients</dd>` : ''}</div>
+      <div><dt>Paid after a Kruux reminder</dt><dd class="fig">${esc(money(overview.recoveredN, overview.cur))}</dd><dd class="quiet small">${plural(overview.recoveredCount, 'invoice')}</dd></div>
+      <div><dt>Average days late when paid</dt><dd class="fig">${overview.avgDaysLate == null ? '–' : overview.avgDaysLate}</dd><dd class="quiet small"><a href="/export/invoices.csv">Export invoices (CSV)</a></dd></div>
+    </dl>
+  </div>
+</section>`;
+}
+
+function dashboard({ paid, user, summary, sequence, points, drafts: allDrafts, upcoming, recent, emailMode, banner, events = [], aging, expected, overview, msg, err }) {
   const firstName = (user.name || '').split(' ')[0];
   const sentence = summary.openCount
     ? `You're owed ${fig(summary.outstandingN, summary.cur)} across ${plural(summary.openCount, 'invoice')}.${summary.overdueN > 0 ? ` ${fig(summary.overdueN, summary.cur)} of that is overdue.` : ' None of it is overdue yet.'}`
@@ -453,6 +486,10 @@ function dashboard({ paid, user, summary, sequence, points, drafts: allDrafts, u
 ${points.length ? `<figure class="trail-fig">${trailSvg({ sequence, points, label: 'Where each unpaid invoice sits in your reminder sequence' })}
   <figcaption>Where each unpaid invoice sits in your reminder sequence. Larger dots are larger amounts; select one to open it.</figcaption>${legend}</figure>`
     : `<div class="empty"><p>Add your unpaid invoices and they'll appear here on your reminder sequence.</p><a class="btn" href="/invoices">Add invoices</a></div>`}
+${events.length ? `<section class="said" aria-labelledby="said-h">
+  <div class="said-head"><h2 id="said-h">Your clients replied</h2><form method="post" action="/events/seen"><button class="btn btn-quiet btn-small">Clear</button></form></div>
+  <ul class="rows">${events.map((e) => `<li><a href="/invoices/${e.invoiceId}">${esc(e.clientName)}, ${esc(e.invoiceNumber)}</a><span>${esc(eventText(e))}</span></li>`).join('')}</ul>
+</section>` : ''}
 <section class="review">
   <h2>Waiting for your review</h2>
   ${failed.length || drafts.length ? `<ul class="drafts">${draftRows}</ul>${paid && drafts.length ? `<form method="post" action="/reminders/send-all"><button class="btn">Send all ${drafts.length}</button></form>` : ''}`
@@ -462,6 +499,7 @@ ${points.length ? `<figure class="trail-fig">${trailSvg({ sequence, points, labe
   <section><h2>Coming up</h2>${upcoming.length ? `<ul class="rows">${upcoming.map((u) => `<li><a href="/invoices/${u.id}">${esc(u.clientName)}, ${esc(u.number)}</a><span class="quiet">${esc(pretty(u.date))}: ${esc(u.label)}</span></li>`).join('')}</ul>` : '<p class="quiet">No reminders scheduled.</p>'}</section>
   <section><h2>Recently sent</h2>${recent.length ? `<ul class="rows">${recent.map((r) => `<li><a href="/reminders/${r.id}">${esc(r.subject)}</a><span class="quiet">To ${esc(r.clientName)}, ${esc(pretty(r.sentAt.slice(0, 10)))}</span></li>`).join('')}</ul>` : '<p class="quiet">Nothing sent yet.</p>'}</section>
 </div>
+${aging && aging.total > 0 ? cashPanel({ aging, expected, overview }) : ''}
 ${emailMode === 'preview' ? '<p class="note">Email is in preview mode: sent reminders go to your Outbox, not to clients, until email sending is set up.</p>' : ''}`,
   });
 }
@@ -477,7 +515,7 @@ function invoicesPage({ user, invoices, filter, counts, msg, err, banner }) {
   const tab = (f, name) => `<a class="filter${filter === f ? ' is-on' : ''}" href="/invoices?filter=${f}"${filter === f ? ' aria-current="true"' : ''}>${name} <span>${counts[f]}</span></a>`;
   return layout({
     title: 'Invoices', user, msg, err, banner, active: 'invoices',
-    body: `<div class="page-head"><h1>Invoices</h1></div>
+    body: `<div class="page-head"><h1>Invoices</h1><a class="btn btn-quiet btn-small" href="/export/invoices.csv">Export CSV</a></div>
 <nav class="filters" aria-label="Filter invoices">${tab('open', 'Unpaid')}${tab('overdue', 'Overdue')}${tab('paid', 'Paid')}${tab('all', 'All')}</nav>
 ${invoices.length ? `<div class="table-wrap"><table><thead><tr><th>Invoice</th><th>Client</th><th class="num">Amount due</th><th>Due</th><th>Timing</th><th>Status</th><th>Last reminder</th></tr></thead><tbody>${rows}</tbody></table></div>`
     : `<div class="empty"><p>${filter === 'paid' ? 'No paid invoices yet.' : 'No invoices here yet. Import a CSV or add one below.'}</p></div>`}
@@ -503,7 +541,7 @@ ${invoices.length ? `<div class="table-wrap"><table><thead><tr><th>Invoice</th><
   });
 }
 
-function invoiceDetail({ user, inv, client, reminders, sequence, stepStates, point, next, msg, err }) {
+function invoiceDetail({ user, inv, client, reminders, sequence, stepStates, point, next, events = [], clientUrl = '', msg, err }) {
   const history = reminders.map((r) => `<li><a href="/reminders/${r.id}">${esc(r.subject)}</a> ${status(r.status)}
     <span class="quiet">${esc(r.stepLabel)}, ${esc(pretty((r.sentAt || r.createdAt).slice(0, 10)))}${r.error ? `. ${esc(r.error)}` : ''}</span></li>`).join('');
   return layout({
@@ -513,23 +551,25 @@ function invoiceDetail({ user, inv, client, reminders, sequence, stepStates, poi
   <div><h1>${esc(client.name)}, ${esc(inv.number)}</h1>
   <p class="invoice-amount">${fig(inv.amount, inv.currency)} <span class="invoice-state">${inv.paused ? status('paused') : status(inv.status)} ${dueLabel(inv)}</span></p></div>
   <div class="actions">
-  ${inv.status === 'open' ? `<form method="post" action="/invoices/${inv.id}/paid"><button class="btn">Mark as paid</button></form>
+  ${inv.status === 'open' ? `<form method="post" action="/invoices/${inv.id}/paid" class="paid-form"><label class="sr" for="paidOn">Paid on</label><input id="paidOn" type="date" name="paidOn" value="${esc(today())}" max="${esc(today())}"><button class="btn">Mark as paid</button></form>
   <form method="post" action="/invoices/${inv.id}/pause"><button class="btn btn-quiet">${inv.paused ? 'Resume reminders' : 'Pause reminders'}</button></form>` : `<form method="post" action="/invoices/${inv.id}/reopen"><button class="btn btn-quiet">Reopen invoice</button></form>`}
   <form method="post" action="/invoices/${inv.id}/delete" data-confirm="Delete this invoice and its reminder history? This can't be undone."><button class="btn btn-quiet btn-danger">Delete</button></form>
   </div>
 </div>
 <figure class="trail-fig">${trailSvg({ sequence, stepStates, points: point ? [point] : [], label: `Reminder sequence for invoice ${inv.number}` })}
-<figcaption>${inv.status !== 'open' ? 'This invoice is closed, so no more reminders will go out.' : inv.paused ? 'Reminders are paused for this invoice.' : next ? `Next reminder: ${esc(next.label)}, ${esc(pretty(next.date))}.` : 'Every step in the sequence has been reached.'}</figcaption></figure>
+<figcaption>${inv.status !== 'open' ? 'This invoice is closed, so no more reminders will go out.' : inv.clientSaysPaidAt ? 'The client says this is paid, so reminders are paused. Mark it paid when the money arrives, or resume reminders.' : inv.paused ? 'Reminders are paused for this invoice.' : inv.promisedDate && inv.promisedDate >= today() ? `The client promised payment by ${esc(pretty(inv.promisedDate))}. Reminders wait until the day after.` : next ? `Next reminder: ${esc(next.label)}, ${esc(pretty(next.date))}.` : 'Every step in the sequence has been reached.'}</figcaption></figure>
 <div class="cols">
 <section><h2>Details</h2><dl class="facts">
   <dt>Client</dt><dd><a href="/clients#c-${client.id}">${esc(client.name)}</a><br>${client.email ? esc(client.email) : '<span class="warn">No email address. Add one on the Clients page.</span>'}</dd>
   <dt>Issued</dt><dd>${esc(pretty(inv.issueDate)) || 'Not recorded'}</dd>
   <dt>Due</dt><dd>${esc(pretty(inv.dueDate))}</dd>
   <dt>From</dt><dd>${esc({ csv: 'CSV import', manual: 'Added by hand', stripe: 'Stripe', xero: 'Xero', quickbooks: 'QuickBooks' }[inv.source] || inv.source)}</dd>
+  ${inv.paidAt ? `<dt>Paid</dt><dd>${esc(pretty(inv.paidAt.slice(0, 10)))}</dd>` : ''}
+  ${clientUrl ? `<dt>Client page</dt><dd><a href="${esc(clientUrl)}" target="_blank" rel="noopener">Open what your client sees</a><br><span class="quiet small">Every reminder links here. Your client can pay, say it's paid, or promise a date.${inv.portalViewedAt ? ` First opened ${esc(pretty(inv.portalViewedAt.slice(0, 10)))}.` : ' Not opened yet.'}</span></dd>` : ''}
 </dl>
 <form method="post" action="/invoices/${inv.id}/link" class="inline-form"><label>Payment link<input name="paymentUrl" type="url" value="${esc(inv.paymentUrl)}" placeholder="https://"></label><button class="btn btn-quiet btn-small">Save link</button></form>
 </section>
-<section><h2>Reminders</h2>${reminders.length ? `<ul class="rows">${history}</ul>` : '<p class="quiet">No reminders yet.</p>'}
+<section>${events.length ? `<h2>Client activity</h2><ul class="rows">${events.map((e) => `<li><span>${esc(eventText(e))}</span><span class="quiet">${esc(pretty(e.createdAt.slice(0, 10)))}</span></li>`).join('')}</ul>` : ''}<h2>Reminders</h2>${reminders.length ? `<ul class="rows">${history}</ul>` : '<p class="quiet">No reminders yet.</p>'}
 ${inv.status === 'open' ? `<form method="post" action="/invoices/${inv.id}/draft-now"><button class="btn btn-quiet btn-small">Write a reminder now</button></form>` : ''}</section>
 </div>`,
   });
@@ -537,10 +577,12 @@ ${inv.status === 'open' ? `<form method="post" action="/invoices/${inv.id}/draft
 
 function clientsPage({ paid, user, clients, tones, msg }) {
   const rows = clients.map((c) => `<form method="post" action="/clients/${c.id}" class="client" id="c-${c.id}">
-  <div class="client-head"><h2>${esc(c.name)}</h2><p class="quiet">${c.openCount ? `${plural(c.openCount, 'unpaid invoice')}, ${fig(c.openTotalN, c.cur)}` : 'Nothing unpaid'}</p>
+  <div class="client-head"><h2>${esc(c.name)}</h2><p class="quiet">${c.openCount ? `${plural(c.openCount, 'unpaid invoice')}, ${fig(c.openTotalN, c.cur)}` : 'Nothing unpaid'}${c.history && c.history.paidCount ? `. Pays ${esc(describeLate(c.history.avgDaysLate))} on average (${plural(c.history.paidCount, 'paid invoice')})` : ''}</p>
   <label class="check"><input type="checkbox" name="paused" ${c.paused ? 'checked' : ''}> Pause all reminders</label></div>
   <div class="fields"><label>Company<input name="name" value="${esc(c.name)}" required></label><label>Billing email<input type="email" name="email" value="${esc(c.email)}"></label><label>Contact name<input name="contactName" value="${esc(c.contactName)}"></label></div>
-  <fieldset class="seg"><legend>Tone</legend>${Object.keys(tones).map((t) => `<label><input type="radio" name="tone" value="${t}" ${c.tone === t ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</fieldset>
+  ${c.bounced ? `<p class="flash flash-err">Emails to ${esc(c.bouncedEmail || c.email)} bounced: ${esc(c.bounceReason || '')}. Reminders to this client are stopped until you change the address.</p>` : ''}
+  <fieldset class="seg"><legend>Tone</legend><label><input type="radio" name="tone" value="auto" ${c.tone === 'auto' ? 'checked' : ''}><span>Auto</span></label>${Object.keys(tones).map((t) => `<label><input type="radio" name="tone" value="${t}" ${c.tone === t ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</fieldset>
+  ${c.auto ? `<p class="quiet small">Auto would use <strong>${esc(c.auto.tone)}</strong>. ${esc(c.auto.reason)}</p>` : ''}
   ${paid ? `<label><span>Notes for drafting <span class="opt">for example: "AP pays on the 15th" or "always pays, just slowly"</span></span><textarea name="notes" rows="2">${esc(c.notes)}</textarea></label>`
     : '<p class="quiet locked">Notes for drafting, like “AP pays on the 15th”, shape Claude-written reminders on the <a href="/billing">paid plan</a>.</p>'}
   <button class="btn btn-small">Save ${esc(c.name)}</button></form>`).join('');
@@ -608,7 +650,20 @@ ${!paid ? `<div class="form">${trailSvg({ sequence, label: 'Your reminder sequen
   ${paid ? `<label class="check"><input type="checkbox" name="autoSend" ${user.autoSend ? 'checked' : ''}> Send reminders automatically, without waiting for my review</label>`
     : '<p class="quiet locked">Automatic sending is part of the <a href="/billing">paid plan</a>. On the free plan you review and send each reminder.</p>'}
   <p class="quiet">${emailMode === 'preview' ? 'Email is in preview mode: reminders go to your Outbox only.' : `Email is sent through ${esc(emailMode === 'smtp' ? 'your SMTP server' : 'Resend')}.`}</p>
-  <button class="btn">Save settings</button></form></section>`,
+  <button class="btn">Save settings</button></form></section>
+<section class="setting" id="payments"><div class="setting-intro"><h2>Getting paid</h2><p class="quiet">What your client sees when they open a reminder, and the extras that help invoices get paid.</p></div>
+<form method="post" action="/settings/payments" class="form">
+  <label class="check"><input type="checkbox" name="clientPage" ${user.clientPage !== false ? 'checked' : ''}> Link each reminder to a page where the client can pay, say it’s paid, or promise a date</label>
+  <label><span>How to pay you <span class="opt">shown on that page when an invoice has no payment link: bank details, a PayPal.me or Stripe payment link</span></span><textarea name="paymentInstructions" rows="3">${esc(user.paymentInstructions)}</textarea></label>
+  <fieldset class="fee"><legend>Late fee</legend>
+    <label class="check"><input type="checkbox" name="lateFeeOn" ${user.lateFee ? 'checked' : ''}> My invoices or contract include a late fee. Mention it in firm reminders (steps with firmness 4 and 5).</label>
+    <div class="fields"><label>Amount<input name="lateFeeValue" inputmode="decimal" value="${esc(user.lateFee?.value ?? '')}" placeholder="1.5"></label>
+    <label>Type<select name="lateFeeKind"><option value="percent" ${user.lateFee?.kind !== 'flat' ? 'selected' : ''}>% of the invoice</option><option value="flat" ${user.lateFee?.kind === 'flat' ? 'selected' : ''}>Flat amount</option></select></label></div>
+    <p class="quiet small">Only turn this on if your terms really include a fee. Kruux never mentions one otherwise.</p>
+  </fieldset>
+  <label class="check"><input type="checkbox" name="weeklyDigest" ${user.weeklyDigest !== false ? 'checked' : ''}> Email me a summary every Monday: what’s owed, what came in, and what clients said</label>
+  <p class="quiet small">Your data: <a href="/export/invoices.csv">export invoices</a> or <a href="/export/reminders.csv">export reminders</a> as CSV.</p>
+  <button class="btn">Save</button></form></section>`,
   });
 }
 
@@ -642,4 +697,60 @@ function errorPage(user, statusCode, message) {
   return user ? layout({ title: 'Error', user, body }) : publicLayout({ title: 'Error', meta: { noindex: true }, body: `<div class="auth-sheet">${body}</div>` });
 }
 
-module.exports = { esc, layout, landing, authForm, dashboard, invoicesPage, invoiceDetail, clientsPage, reminderPage, settingsPage, outboxPage, billingPage, templatesPage, errorPage, trailSvg, freeBanner, waitlistNotice, waitlistAction, waitlistAdmin, privacyPage, planLists, SITE_DESCRIPTION };
+// What the client sees: their invoice, how to pay, and three one-click answers.
+function clientPage({ invoice, user, client, from, amount, due, daysLate, minPromise, maxPromise, done, err }) {
+  const open = invoice.status === 'open';
+  const pay = invoice.paymentUrl ? `<p><a class="btn btn-pay" href="${esc(invoice.paymentUrl)}" rel="noopener">Pay ${esc(amount)} now</a></p>`
+    : user.paymentInstructions ? `<div class="pay-how"><h2>How to pay</h2><p>${esc(user.paymentInstructions).replace(/\n/g, '<br>')}</p></div>` : '';
+  const status = !open ? 'This invoice is settled. Thank you!'
+    : invoice.clientSaysPaidAt ? 'You told us this is paid. Thank you! Reminders have stopped.'
+    : invoice.promisedDate && invoice.promisedDate >= today() ? `You said you'd pay by ${pretty(invoice.promisedDate)}. No reminders until then.`
+    : daysLate > 0 ? `${daysLate} day${daysLate === 1 ? '' : 's'} past due` : daysLate === 0 ? 'Due today' : `Due in ${-daysLate} day${daysLate === -1 ? '' : 's'}`;
+  return `${head(`Invoice ${invoice.number} from ${from}`, { noindex: true })}<body class="public client-page">
+<main class="auth-sheet client-sheet" id="main">
+  <p class="quiet">Invoice from <strong>${esc(from)}</strong></p>
+  <h1>${esc(amount)}</h1>
+  <dl class="facts"><dt>Invoice</dt><dd>${esc(invoice.number)}</dd><dt>For</dt><dd>${esc(client.name || '')}</dd><dt>Due</dt><dd>${esc(due)}</dd><dt>Status</dt><dd>${esc(status)}</dd></dl>
+  ${done ? `<p class="flash flash-ok" role="status">${esc(done)}</p>` : ''}${err ? `<p class="flash flash-err" role="alert">${esc(err)}</p>` : ''}
+  ${open && !done ? `${pay}
+  <div class="answers">
+    <h2>${pay ? 'Or let' : 'Let'} ${esc(from)} know</h2>
+    <form method="post" class="answer"><input type="hidden" name="action" value="paid"><button class="btn btn-quiet">I’ve already paid</button></form>
+    <form method="post" class="answer answer-date"><input type="hidden" name="action" value="promise"><label>I’ll pay by<input type="date" name="date" min="${esc(minPromise)}" max="${esc(maxPromise)}" required></label><button class="btn btn-quiet">Confirm date</button></form>
+    <form method="post" class="answer answer-q"><input type="hidden" name="action" value="question"><label>Something’s wrong, or I need a copy<textarea name="note" rows="2" maxlength="1000" placeholder="For example: please send it to accounts@…"></textarea></label><button class="btn btn-quiet">Send message</button></form>
+  </div>` : ''}
+  <p class="quiet small powered">Payment reminders by <a href="/">Kruux</a></p>
+</main></body></html>`;
+}
+
+function forgotForm({ err, sent, email = '' }) {
+  return publicLayout({
+    title: 'Reset your password', bodyClass: 'auth', meta: { noindex: true }, err,
+    body: `<section class="auth-sheet">
+<h1>Reset your password</h1>
+${sent ? `<p>If <strong>${esc(email)}</strong> has a Kruux account, a reset link is on its way. It works for one hour.</p><p class="quiet"><a href="/login">Back to log in</a></p>`
+  : `<p class="quiet">Enter the email you signed up with and we’ll send you a link to choose a new password.</p>
+<form method="post" action="/forgot" class="form">
+  <label>Email<input type="email" name="email" value="${esc(email)}" autocomplete="email" required></label>
+  <button class="btn">Send reset link</button>
+</form>
+<p class="quiet"><a href="/login">Back to log in</a></p>`}
+</section>`,
+  });
+}
+
+function resetForm({ token, err, invalid }) {
+  return publicLayout({
+    title: 'Choose a new password', bodyClass: 'auth', meta: { noindex: true }, err,
+    body: `<section class="auth-sheet">
+<h1>Choose a new password</h1>
+${invalid ? '<p>This reset link has expired or was already used.</p><p><a class="btn" href="/forgot">Send a new link</a></p>'
+  : `<form method="post" action="/reset/${esc(token)}" class="form">
+  <label><span>New password <span class="opt">8 characters or more</span></span><input type="password" name="password" minlength="8" autocomplete="new-password" required></label>
+  <button class="btn">Save and log in</button>
+</form>`}
+</section>`,
+  });
+}
+
+module.exports = { esc, layout, landing, authForm, dashboard, invoicesPage, invoiceDetail, clientsPage, reminderPage, settingsPage, outboxPage, billingPage, templatesPage, forgotForm, resetForm, clientPage, errorPage, trailSvg, freeBanner, waitlistNotice, waitlistAction, waitlistAdmin, privacyPage, planLists, SITE_DESCRIPTION };

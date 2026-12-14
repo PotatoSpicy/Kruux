@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
-    "test": "node test/smoke.js",
+    "test": "node test/smoke.js && node test/store.js && node test/features.js",
     "build:pages": "node scripts/build-pages.js"
   },
   "engines": {

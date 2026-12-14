@@ -417,3 +417,51 @@ textarea.letter-body:focus { border-color: var(--ballpoint); }
   .trail-fig figcaption, .legend { position: sticky; left: 0; }
   .client-head { grid-template-columns: 1fr; } .client-head .check { grid-column: 1; grid-row: auto; }
 }
+
+/* ---------- Getting paid: replies, cash panel, client page ---------- */
+.small { font-size: var(--t-xs); }
+.said { margin: 28px 0; padding: 18px 22px; border-radius: var(--r-sheet); background: var(--ballpoint-wash); border-left: 4px solid var(--ballpoint); }
+.said-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; }
+.said-head h2 { margin: 0; }
+.said .rows li span:last-child { color: var(--ink-2); }
+.cash { margin: 40px 0 8px; }
+.cash h2 { margin-bottom: 14px; }
+.cash h3 { font-size: var(--t-s); color: var(--ink-2); font-weight: 600; margin-bottom: 10px; }
+.cash-cols { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 40px; align-items: start; }
+.ages { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.age { display: grid; grid-template-columns: 9.5rem 1fr 8.5rem; gap: 12px; align-items: center; font-size: var(--t-s); }
+.age-bar { height: 12px; background: var(--panel); border-radius: 99px; overflow: hidden; }
+.age-bar span { display: block; height: 100%; border-radius: 99px; background: var(--ballpoint); }
+.age-current .age-bar span { background: var(--paid); }
+.age-d31_60 .age-bar span { background: #b88a00; }
+.age-d61_90 .age-bar span, .age-d90 .age-bar span { background: var(--postage); }
+.age-n { text-align: right; }
+.cash-tally { grid-template-columns: 1fr; margin: 0; gap: 12px; }
+.cash-tally div { flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.cash-tally dt { flex: 1 1 100%; }
+.cash-tally dd { margin: 0; }
+.cash-tally div:last-child dd { color: inherit; }
+.paid-form { display: flex; gap: 8px; align-items: center; }
+.paid-form input[type="date"] { width: auto; }
+.fee { border: 0; padding: 0; margin: 0; display: grid; gap: 10px; }
+.fee legend { font-weight: 700; margin-bottom: 6px; }
+
+.client-page { min-height: 100vh; display: flex; align-items: flex-start; justify-content: center; padding: 24px 16px; }
+.client-sheet { width: 100%; max-width: 480px; margin: 32px auto; }
+.client-sheet h1 { font-size: var(--t-3xl); letter-spacing: -0.02em; margin: 4px 0 18px; }
+.btn-pay { width: 100%; justify-content: center; font-size: var(--t-l); padding: 0.85em 1.2em; }
+.pay-how { background: var(--panel); border-radius: var(--r-input); padding: 14px 16px; margin: 12px 0; }
+.pay-how h2, .answers h2 { font-size: var(--t-m); margin-bottom: 8px; }
+.answers { margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--rule); display: grid; gap: 14px; }
+.answer { display: grid; gap: 8px; }
+.answer-date { grid-template-columns: 1fr auto; align-items: end; }
+.answer label { display: grid; gap: 4px; font-size: var(--t-s); }
+.powered { margin-top: 28px; text-align: center; }
+.page-head > .btn { align-self: center; }
+@media (max-width: 760px) {
+  .cash-cols { grid-template-columns: 1fr; }
+  .age { grid-template-columns: 7.5rem 1fr 7rem; }
+  .answer-date { grid-template-columns: 1fr; }
+}
+.cash-tally dd.small { font-size: var(--t-s); line-height: 1.3; }
+.age-n .fig { font-size: var(--t-s); }
