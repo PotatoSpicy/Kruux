@@ -7,7 +7,7 @@ const landingOnly = () => /^(1|true|yes)$/i.test(process.env.LANDING_ONLY || '')
 const isProduction = () => process.env.NODE_ENV === 'production';
 
 // Paths a landing-only deployment answers. Everything else is a 404.
-const LANDING_PATHS = [/^\/$/, /^\/static\//, /^\/waitlist(\/|$)/, /^\/admin\/waitlist(\.csv)?$/, /^\/privacy$/, /^\/healthz$/, /^\/robots\.txt$/];
+const LANDING_PATHS = [/^\/$/, /^\/static\//, /^\/waitlist(\/|$)/, /^\/admin\/waitlist(\.csv)?$/, /^\/privacy$/, /^\/healthz$/, /^\/robots\.txt$/, /^\/sitemap\.xml$/];
 const isLandingPath = (path) => LANDING_PATHS.some((re) => re.test(path));
 
 // Returns { errors, warnings } for a production start. Errors stop the server: without them,

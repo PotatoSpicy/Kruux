@@ -136,6 +136,120 @@ async function req(method, url, form) {
   assert.strictEqual(db.all('users')[0].plan, 'active');
   ok('Stripe webhook verifies signatures and activates the plan');
 
+  // No duplicate emails: overlapping engine runs, and a double-clicked Send
+  {
+    const scheduler = require('../src/scheduler');
+    const { sendReminder } = require('../src/mailer');
+    const u = db.insert('users', { email: 'dup@example.com', autoSend: true });
+    const c = db.insert('clients', { userId: u.id, name: 'Dup Co', email: 'ap@dup.example', paused: false });
+    const inv = db.insert('invoices', { userId: u.id, clientId: c.id, number: 'DUP-1', amount: 100, currency: 'USD', dueDate: '2026-12-01', status: 'open', paused: false });
+    await Promise.all([scheduler.runForUser(u, { sync: false }), scheduler.runForUser(u, { sync: false })]);
+    assert.strictEqual(db.all('reminders', (x) => x.invoiceId === inv.id).length, 1, 'overlapping runs draft once');
+    assert.strictEqual(db.all('outbox', (e) => e.userId === u.id).length, 1, 'overlapping runs send once');
+    const inv2 = db.insert('invoices', { userId: u.id, clientId: c.id, number: 'DUP-2', amount: 100, currency: 'USD', dueDate: '2026-12-01', status: 'open', paused: false });
+    const r2 = db.insert('reminders', { userId: u.id, invoiceId: inv2.id, clientId: c.id, step: 2, status: 'draft', subject: 's', body: 'b' });
+    await Promise.all([sendReminder(r2.id), sendReminder(r2.id)]);
+    assert.strictEqual(db.all('outbox', (e) => e.userId === u.id).length, 2, 'double-clicked Send delivers once');
+  }
+  ok('no duplicate emails from overlapping runs or a double-clicked Send');
+
+  // Failed sends: retried automatically with auto-send, capped, and shown to manual users
+  {
+    const scheduler = require('../src/scheduler');
+    const mk = (autoSend) => {
+      const u = db.insert('users', { email: `retry${autoSend}@example.com`, autoSend });
+      const c = db.insert('clients', { userId: u.id, name: 'Retry Co', email: 'ap@retry.example', paused: false });
+      const inv = db.insert('invoices', { userId: u.id, clientId: c.id, number: 'R-1', amount: 100, currency: 'USD', dueDate: '2026-12-01', status: 'open', paused: false });
+      return { u, inv };
+    };
+    const forInv = (inv) => db.all('reminders', (x) => x.invoiceId === inv.id);
+    process.env.SMTP_HOST = '127.0.0.1'; process.env.SMTP_PORT = '1'; // nothing listens: every send fails
+    const a = mk(true);
+    await scheduler.runForUser(a.u, { sync: false });
+    assert.strictEqual(forInv(a.inv)[0].status, 'failed');
+    await scheduler.runForUser(a.u, { sync: false });
+    await scheduler.runForUser(a.u, { sync: false });
+    await scheduler.runForUser(a.u, { sync: false }); // 4th run: over the cap, no more tries
+    assert.strictEqual(forInv(a.inv).length, 1, 'retries reuse the same reminder');
+    assert.strictEqual(forInv(a.inv)[0].attempts, 3, 'stops after 3 attempts');
+    const b = mk(true);
+    await scheduler.runForUser(b.u, { sync: false });
+    process.env.SMTP_HOST = ''; // email provider is back
+    await scheduler.runForUser(b.u, { sync: false });
+    assert.strictEqual(forInv(b.inv)[0].status, 'sent', 'retry succeeds once email works again');
+    process.env.SMTP_HOST = '127.0.0.1';
+    const m = mk(false);
+    await scheduler.runForUser(m.u, { sync: false });
+    const mr = forInv(m.inv)[0];
+    db.update('reminders', mr.id, { status: 'failed', error: 'Mailbox unavailable' });
+    await scheduler.runForUser(m.u, { sync: false });
+    assert.strictEqual(forInv(m.inv).length, 1, 'manual mode: no duplicate draft after a failure');
+    process.env.SMTP_HOST = '';
+    const savedCookie = cookie;
+    cookie = ''; await req('POST', '/signup', { name: 'M', email: 'manualfail@example.com', password: 'password123' });
+    const mu = db.find('users', (x) => x.email === 'manualfail@example.com');
+    db.update('reminders', mr.id, { userId: mu.id });
+    const dash = await req('GET', '/dashboard');
+    assert.ok(dash.text.includes('Not sent: Mailbox unavailable') && dash.text.includes('Try again'), 'failed reminder shown on dashboard');
+    cookie = savedCookie;
+  }
+  ok('failed sends retry up to 3 times with auto-send, and show on the dashboard');
+
+  // Editing the sequence: steps are matched by timing, not position
+  {
+    const scheduler = require('../src/scheduler');
+    const u = db.insert('users', { email: 'seq@example.com', autoSend: true });
+    const c = db.insert('clients', { userId: u.id, name: 'Seq Co', email: 'ap@seq.example', paused: false });
+    const inv = db.insert('invoices', { userId: u.id, clientId: c.id, number: 'S-1', amount: 100, currency: 'USD', dueDate: '2026-11-01', status: 'open', paused: false });
+    await scheduler.runForUser(u, { sync: false }); // 38 days overdue: the 30-day final reminder
+    db.update('users', u.id, { sequence: [{ offset: 1, label: 'A', firmness: 2 }, { offset: 60, label: 'B', firmness: 4 }] });
+    process.env.FAKE_TODAY = '2026-12-20'; // 49 days: nothing new is due, and the 1-day step isn't resent
+    assert.strictEqual(await scheduler.runForUser(db.get('users', u.id), { sync: false }), 0);
+    process.env.FAKE_TODAY = '2027-01-05'; // 65 days: the new 60-day step is due
+    assert.strictEqual(await scheduler.runForUser(db.get('users', u.id), { sync: false }), 1, 'new step sends after a shortened sequence');
+    const legacy = { step: 4, stepLabel: 'Final reminder' }; // saved before offsets existed
+    assert.strictEqual(scheduler.reminderOffset(legacy, scheduler.DEFAULT_SEQUENCE), 30);
+    process.env.FAKE_TODAY = '2026-12-09';
+  }
+  ok('editing the sequence never stalls or repeats reminders');
+
+  // Time zones: "today" is the user's calendar day
+  {
+    const { today, withTz } = require('../src/dates');
+    const saved = process.env.FAKE_TODAY; process.env.FAKE_TODAY = '';
+    const kiritimati = withTz('Pacific/Kiritimati', () => today()); // UTC+14
+    const niue = withTz('Pacific/Niue', () => today()); // UTC-11
+    assert.notStrictEqual(kiritimati, niue, 'opposite sides of the date line differ');
+    assert.strictEqual(withTz('Not/AZone', () => today()), withTz(null, () => today()), 'bad zone falls back to UTC');
+    process.env.FAKE_TODAY = saved;
+    cookie = ''; await req('POST', '/signup', { name: 'Tz', email: 'tz@example.com', password: 'password123', timezone: 'America/Chicago' });
+    assert.strictEqual(db.find('users', (x) => x.email === 'tz@example.com').timezone, 'America/Chicago');
+    await req('POST', '/settings', { name: 'Tz', timezone: 'Not/AZone' });
+    assert.strictEqual(db.find('users', (x) => x.email === 'tz@example.com').timezone, '', 'invalid zone rejected');
+  }
+  ok('time zone saved at sign-up and used for "today"');
+
+  // SEO: public pages are described and indexable; app pages are not
+  {
+    const saved = cookie; cookie = '';
+    const home = await req('GET', '/');
+    assert.ok(/<meta name="description" content="[^"]{120,160}">/.test(home.text), 'landing has a 120-160 char description');
+    assert.ok(home.text.includes('"@type":"SoftwareApplication"'), 'landing structured data');
+    const tpl = await req('GET', '/payment-reminder-email-templates');
+    assert.strictEqual(tpl.status, 200);
+    assert.strictEqual((tpl.text.match(/<h1/g) || []).length, 1);
+    assert.strictEqual((tpl.text.match(/class="letter tpl-letter"/g) || []).length, 15, '5 steps x 3 tones');
+    { const m = tpl.text.match(/[\s\S]{0,80}(undefined|NaN)[\s\S]{0,40}/); assert.ok(!m, 'templates fully filled in: ' + (m && m[0])); }
+    const robots = await req('GET', '/robots.txt');
+    assert.ok(robots.text.includes('Disallow: /dashboard') && robots.text.includes('Sitemap:'));
+    const map = await req('GET', '/sitemap.xml');
+    assert.ok(map.text.includes('/payment-reminder-email-templates</loc>'));
+    const login = await req('GET', '/login');
+    assert.ok(login.text.includes('<meta name="robots" content="noindex">'), 'login is noindex');
+    cookie = saved;
+  }
+  ok('SEO: descriptions, structured data, templates page, robots.txt, sitemap, noindex');
+
   // Bad login
   cookie = '';
   r = await req('POST', '/login', { email: 'ryan@example.com', password: 'wrong-password' });

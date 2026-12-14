@@ -10,7 +10,7 @@ const integrations = require('./integrations');
 const { importCsv, upsertInvoice, parseAmount } = require('./importer');
 const { sendReminder, emailMode } = require('./mailer');
 const { draftReminder, templateDraft, buildContext, money, TONES } = require('./ai');
-const { today, addDays, daysBetween, normalizeDate, pretty } = require('./dates');
+const { today, addDays, daysBetween, normalizeDate, pretty, withTz, validTz } = require('./dates');
 const { consumeState } = require('./integrations/oauth');
 const waitlist = require('./waitlist');
 const plans = require('./plans');
@@ -37,13 +37,33 @@ app.use((req, res, next) => {
   res.status(404).send(V.errorPage(null, 404, 'That page does not exist.'));
 });
 app.get('/healthz', (req, res) => res.type('text').send('ok'));
-app.get('/robots.txt', (req, res) => res.type('text').send(`User-agent: *\nDisallow: /admin/\nDisallow: /waitlist/\n${config.landingOnly() ? '' : 'Disallow: /dashboard\n'}`));
+app.get('/robots.txt', (req, res) => {
+  const base = (process.env.BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+  const app = ['/admin/', '/waitlist/', ...(config.landingOnly() ? [] : ['/dashboard', '/invoices', '/clients', '/reminders', '/outbox', '/settings', '/billing', '/integrations', '/login'])];
+  res.type('text/plain').send(`User-agent: *\n${app.map((p) => `Disallow: ${p}`).join('\n')}\n\nSitemap: ${base}/sitemap.xml\n`);
+});
 app.post('/billing/webhook', express.raw({ type: 'application/json' }), billing.webhook);
 app.use(express.urlencoded({ extended: false, limit: '5mb' }));
-app.use('/static', express.static(path.join(__dirname, '..', 'public')));
+app.use('/static', express.static(path.join(__dirname, '..', 'public'), { maxAge: config.isProduction() ? '1d' : 0 }));
 // three.js for the landing-page background, served from our own origin (no CDN).
 app.use('/static/three', express.static(path.join(__dirname, '..', 'node_modules', 'three', 'build'), { maxAge: '7d' }));
+
+// ---------------- Search engines ----------------
+const PUBLIC_PAGES = ['/', '/payment-reminder-email-templates', '/signup', '/privacy'];
+const siteUrl = (req) => (process.env.BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+app.get('/sitemap.xml', (req, res) => {
+  const pages = config.landingOnly() ? ['/', '/privacy'] : PUBLIC_PAGES;
+  const urls = pages.map((p) => `<url><loc>${siteUrl(req)}${p}</loc></url>`).join('');
+  res.type('application/xml').send(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls}</urlset>`);
+});
+// Signed-in pages, login and errors are never indexed (pages also carry a robots meta tag).
+app.use((req, res, next) => {
+  if (!PUBLIC_PAGES.includes(req.path)) res.setHeader('X-Robots-Tag', 'noindex');
+  next();
+});
 app.use(auth.loadUser);
+// Dates on every page follow the signed-in user's time zone.
+app.use((req, res, next) => withTz(req.user?.timezone, next));
 app.use((req, res, next) => {
   if (req.user) req.user = { ...req.user, draftCount: db.all('reminders', (r) => r.userId === req.user.id && r.status === 'draft').length };
   next();
@@ -69,12 +89,37 @@ function planBanner(user) {
   if (plans.isPaid(user)) return '';
   return V.freeBanner({ open: plans.openInvoiceCount(user.id), limit: plans.FREE_OPEN_INVOICES, price: plans.PRICE });
 }
+
+// What Kruux has done for this account so far: shown on the billing page and dashboard.
+function results(user) {
+  const sent = db.all('reminders', (r) => r.userId === user.id && r.status === 'sent');
+  const remindedIds = new Set(sent.map((r) => r.invoiceId));
+  const paid = db.all('invoices', (i) => i.userId === user.id && i.status === 'paid' && remindedIds.has(i.id));
+  const waiting = db.all('reminders', (r) => r.userId === user.id && r.status === 'draft').length;
+  return { sentCount: sent.length, paidCount: paid.length, paidN: paid.reduce((a, i) => a + i.amount, 0), cur: paid[0]?.currency || 'USD', waiting };
+}
 // Sends a free user to the billing page with a plain reason.
 const paidOnly = (res, what) => back(res, '/billing', `${what} is part of the paid plan.`, true);
 
 // ---------------- Auth ----------------
+// The public templates page: the drafting engine's real output, with placeholders a reader can fill in.
+function reminderTemplates() {
+  const seq = scheduler.DEFAULT_SEQUENCE;
+  const timing = (o) => (o < 0 ? `due in ${-o} days` : `${o} day${o === 1 ? '' : 's'} overdue`);
+  return seq.map((step, i) => ({
+    step,
+    drafts: Object.fromEntries(Object.keys(TONES).map((tone) => [tone, templateDraft({
+      tone_key: tone, firmness_1_to_5: step.firmness, invoice_number: '[invoice number]', amount: '[amount]',
+      due_date: '[due date]', timing: timing(step.offset), client_contact_first_name: '[Name]', client_company: '[client company]',
+      previous_reminders_sent: seq.slice(0, i).map((s) => ({ subject: s.label })),
+      payment_link: '[payment link]', signature: '[Your name]\n[Business name]',
+    })])),
+  }));
+}
+
 app.get('/', (req, res) => (req.user && !config.landingOnly() ? res.redirect('/dashboard') : res.send(V.landing(landingDemo()))));
 app.get('/privacy', (req, res) => res.send(V.privacyPage()));
+app.get('/payment-reminder-email-templates', (req, res) => res.send(V.templatesPage({ templates: reminderTemplates() })));
 app.get('/signup', (req, res) => res.send(V.authForm('signup')));
 app.get('/login', (req, res) => res.send(V.authForm('login')));
 
@@ -87,7 +132,7 @@ app.post('/signup', async (req, res) => {
   const user = db.insert('users', {
     email, name, passHash: await auth.hashPassword(password),
     businessName: String(req.body.businessName || '').trim(), fromName: '', replyTo: '', signature: '',
-    autoSend: false, sequence: scheduler.DEFAULT_SEQUENCE, plan: 'free',
+    autoSend: false, sequence: scheduler.DEFAULT_SEQUENCE, plan: 'free', timezone: validTz(req.body.timezone) || '',
   });
   auth.startSession(res, user.id);
   back(res, '/invoices', 'Welcome! Add or import your open invoices to get started.');
@@ -99,6 +144,8 @@ app.post('/login', async (req, res) => {
   if (!user || !(await auth.checkPassword(String(req.body.password || ''), user.passHash))) {
     return res.send(V.authForm('login', { err: 'Email or password is incorrect.', email }));
   }
+  // Accounts created before time zones existed pick theirs up from the browser.
+  if (!user.timezone && validTz(req.body.timezone)) db.update('users', user.id, { timezone: req.body.timezone });
   auth.startSession(res, user.id);
   res.redirect('/dashboard');
 });
@@ -114,7 +161,7 @@ app.get('/dashboard', requireUser, (req, res) => {
   const since = addDays(today(), -30);
   const recovered = db.all('invoices', (i) => i.userId === u.id && i.status === 'paid' && (i.paidAt || '').slice(0, 10) >= since
     && db.find('reminders', (r) => r.invoiceId === i.id && r.status === 'sent'));
-  const drafts = db.all('reminders', (r) => r.userId === u.id && r.status === 'draft').map((r) => {
+  const drafts = db.all('reminders', (r) => r.userId === u.id && (r.status === 'draft' || r.status === 'failed')).map((r) => {
     const inv = db.get('invoices', r.invoiceId);
     return { ...r, clientName: clientName(inv.clientId), invoiceNumber: inv.number };
   });
@@ -193,7 +240,7 @@ app.get('/invoices/:id', requireUser, (req, res) => {
   const next = scheduler.nextStepDate(req.user, inv);
   const short = (d) => pretty(d).replace(/, \d{4}$/, '');
   const stepStates = sequence.map((s, i) => {
-    const r = reminders.find((x) => x.step === i && !x.manual);
+    const r = reminders.find((x) => !x.manual && scheduler.reminderOffset(x, sequence) === s.offset);
     const date = addDays(inv.dueDate, s.offset);
     if (r?.status === 'sent') return { state: 'sent', note: `Sent ${short(r.sentAt.slice(0, 10))}` };
     if (r) return { state: r.status, note: { draft: 'Waiting for review', skipped: 'Skipped', failed: 'Not sent' }[r.status] };
@@ -246,7 +293,7 @@ app.post('/invoices/:id/draft-now', requireUser, async (req, res) => {
   const idx = Math.max(0, scheduler.currentStep(seq, inv.dueDate));
   const history = db.all('reminders', (r) => r.invoiceId === inv.id && r.status === 'sent');
   const d = await draftReminder({ user: req.user, client, invoice: inv, step: seq[idx], history });
-  const r = db.insert('reminders', { userId: req.user.id, invoiceId: inv.id, clientId: client.id, step: idx, stepLabel: `${seq[idx].label} (manual)`, status: 'draft', subject: d.subject, body: d.body, aiGenerated: d.aiGenerated, scheduledFor: today(), manual: true });
+  const r = db.insert('reminders', { userId: req.user.id, invoiceId: inv.id, clientId: client.id, step: idx, offset: seq[idx].offset, stepLabel: `${seq[idx].label} (manual)`, status: 'draft', subject: d.subject, body: d.body, aiGenerated: d.aiGenerated, scheduledFor: today(), manual: true });
   res.redirect(`/reminders/${r.id}`);
 });
 
@@ -303,7 +350,7 @@ app.post('/reminders/:id', requireUser, async (req, res) => {
     const inv = db.get('invoices', r.invoiceId);
     const seq = plans.sequenceFor(req.user);
     const history = db.all('reminders', (x) => x.invoiceId === inv.id && x.status === 'sent');
-    const d = await draftReminder({ user: req.user, client: db.get('clients', inv.clientId), invoice: inv, step: seq[Math.min(r.step, seq.length - 1)], history });
+    const d = await draftReminder({ user: req.user, client: db.get('clients', inv.clientId), invoice: inv, step: seq.find((s) => s.offset === scheduler.reminderOffset(r, seq)) || seq[Math.min(r.step, seq.length - 1)], history });
     db.update('reminders', r.id, { subject: d.subject, body: d.body, aiGenerated: d.aiGenerated, status: 'draft' });
     return back(res, `/reminders/${r.id}`, 'Rewritten.');
   }
@@ -333,6 +380,7 @@ app.post('/settings', requireUser, (req, res) => {
   db.update('users', req.user.id, {
     name: s(b.name), businessName: s(b.businessName), fromName: s(b.fromName), replyTo: s(b.replyTo).toLowerCase(),
     signature: s(b.signature, 500), autoSend: plans.isPaid(req.user) && b.autoSend === 'on',
+    ...(b.timezone !== undefined ? { timezone: validTz(s(b.timezone, 80)) || '' } : {}),
   });
   back(res, '/settings', 'Settings saved.');
 });
@@ -414,7 +462,7 @@ app.get('/outbox', requireUser, (req, res) => {
 
 app.get('/billing', requireUser, (req, res) => res.send(V.billingPage({
   user: req.user, enabled: billing.enabled(), paid: plans.isPaid(req.user), price: plans.PRICE, limit: plans.FREE_OPEN_INVOICES,
-  open: plans.openInvoiceCount(req.user.id), ...flash(req),
+  open: plans.openInvoiceCount(req.user.id), results: results(req.user), ...flash(req),
 })));
 app.post('/billing/checkout', requireUser, billing.checkout);
 app.post('/billing/portal', requireUser, billing.portal);

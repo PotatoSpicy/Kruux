@@ -1,8 +1,8 @@
 // The reminder engine: decides which invoices need a reminder today, drafts it, and (optionally) sends it.
 const db = require('./db');
-const { today, addDays } = require('./dates');
+const { today, addDays, withTz } = require('./dates');
 const { draftReminder } = require('./ai');
-const { sendReminder } = require('./mailer');
+const { sendReminder, MAX_ATTEMPTS } = require('./mailer');
 const plans = require('./plans');
 const integrations = require('./integrations');
 
@@ -15,12 +15,26 @@ function currentStep(sequence, dueDate, on = today()) {
   return idx;
 }
 
+// Reminders are matched to steps by timing (days from the due date), not by position,
+// so adding, removing or reordering steps never stalls or repeats a reminder.
+// Older reminders saved before `offset` existed are matched by label, then by position.
+function reminderOffset(r, seq) {
+  if (Number.isFinite(r.offset)) return r.offset;
+  const label = String(r.stepLabel || '').replace(/ \(manual\)$/, '');
+  const byLabel = seq.find((s) => s.label === label);
+  if (byLabel) return byLabel.offset;
+  return seq[r.step]?.offset ?? -Infinity;
+}
+
+// Failed sends don't count as done: they are retried, or superseded by a later step.
+const counts = (r) => r.status !== 'failed';
+
 function nextStepDate(user, inv) {
   const seq = plans.sequenceFor(user);
-  const sent = db.all('reminders', (r) => r.invoiceId === inv.id).map((r) => r.step);
-  const maxDone = sent.length ? Math.max(...sent) : -1;
-  const next = seq.findIndex((s, i) => i > maxDone && addDays(inv.dueDate, s.offset) > today());
-  return next === -1 ? null : { date: addDays(inv.dueDate, seq[next].offset), label: seq[next].label };
+  const done = db.all('reminders', (r) => r.invoiceId === inv.id && counts(r)).map((r) => reminderOffset(r, seq));
+  const maxDone = done.length ? Math.max(...done) : -Infinity;
+  const next = seq.find((s) => s.offset > maxDone && addDays(inv.dueDate, s.offset) > today());
+  return next ? { date: addDays(inv.dueDate, next.offset), label: next.label } : null;
 }
 
 async function processInvoice(user, inv) {
@@ -30,16 +44,28 @@ async function processInvoice(user, inv) {
   const seq = plans.sequenceFor(user);
   const idx = currentStep(seq, inv.dueDate);
   if (idx < 0) return null;
+  const due = seq[idx].offset;
 
   const existing = db.all('reminders', (r) => r.invoiceId === inv.id);
-  if (existing.some((r) => r.step >= idx)) return null;
-  // A newer step supersedes any draft that was never approved.
-  for (const r of existing.filter((r) => r.status === 'draft')) db.update('reminders', r.id, { status: 'skipped', error: 'Superseded by a later step' });
+  if (existing.some((r) => counts(r) && reminderOffset(r, seq) >= due)) return null;
+
+  // The step that's due already failed to send: retry it rather than writing a second one.
+  const failed = existing.find((r) => r.status === 'failed' && reminderOffset(r, seq) === due);
+  if (failed) {
+    if (!user.autoSend || !plans.isPaid(user) || (failed.attempts || 0) >= MAX_ATTEMPTS) return null;
+    const out = await sendReminder(failed.id);
+    return out?.status === 'sent' ? out : null;
+  }
+
+  // A newer step supersedes any draft that was never approved, and any older failed send.
+  for (const r of existing.filter((r) => r.status === 'draft' || r.status === 'failed')) {
+    db.update('reminders', r.id, { status: 'skipped', error: 'Superseded by a later step' });
+  }
 
   const history = existing.filter((r) => r.status === 'sent').sort((a, b) => a.sentAt.localeCompare(b.sentAt));
   const draft = await draftReminder({ user, client, invoice: inv, step: seq[idx], history });
   const reminder = db.insert('reminders', {
-    userId: user.id, invoiceId: inv.id, clientId: client.id, step: idx, stepLabel: seq[idx].label,
+    userId: user.id, invoiceId: inv.id, clientId: client.id, step: idx, offset: due, stepLabel: seq[idx].label,
     status: 'draft', subject: draft.subject, body: draft.body, aiGenerated: draft.aiGenerated, scheduledFor: today(),
   });
   if (user.autoSend && plans.isPaid(user)) return sendReminder(reminder.id);
@@ -54,8 +80,17 @@ function cleanupSettled(userId) {
   }
 }
 
+// One run per user at a time: the hourly tick and "Sync and check now" can overlap,
+// and two runs would each draft (and auto-send) the same step.
+const inFlight = new Set();
+async function runForUser(user, opts) {
+  if (inFlight.has(user.id)) return 0;
+  inFlight.add(user.id);
+  try { return await withTz(user.timezone, () => runUnlocked(user, opts)); } finally { inFlight.delete(user.id); }
+}
+
 // Free accounts only run when the user clicks, and never sync (connections are a paid feature).
-async function runForUser(user, { sync = true } = {}) {
+async function runUnlocked(user, { sync = true } = {}) {
   if (sync && plans.isPaid(user)) await integrations.syncAll(user.id);
   cleanupSettled(user.id);
   let created = 0;
@@ -85,4 +120,4 @@ function start() {
   console.log(`[engine] running every ${minutes} min`);
 }
 
-module.exports = { DEFAULT_SEQUENCE, currentStep, nextStepDate, processInvoice, runForUser, tick, start };
+module.exports = { DEFAULT_SEQUENCE, currentStep, nextStepDate, reminderOffset, processInvoice, runForUser, tick, start };

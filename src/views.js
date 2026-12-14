@@ -5,6 +5,7 @@ const config = require('./config');
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const json = (v) => JSON.stringify(v).replace(/</g, '\\u003c');
+const timeZones = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : [];
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
 const FONTS = `<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -12,10 +13,17 @@ const FONTS = `<link rel="preconnect" href="https://fonts.googleapis.com"><link 
 
 const STATUS = {
   open: 'Open', paid: 'Paid', draft: 'Waiting for review', sent: 'Sent', skipped: 'Skipped', failed: 'Not sent',
-  paused: 'Paused', connected: 'Connected', overdue: 'Overdue', upcoming: 'Not due yet',
+  paused: 'Paused', sending: 'Sending', connected: 'Connected', overdue: 'Overdue', upcoming: 'Not due yet',
 };
 const status = (s) => `<span class="status s-${esc(s)}">${esc(STATUS[s] || s)}</span>`;
 const fig = (amount, cur) => `<span class="fig">${esc(money(amount, cur))}</span>`;
+
+// Delivery errors in words a user can act on; the raw text stays in the tooltip.
+function sendError(e) {
+  if (!e) return 'delivery failed';
+  if (/ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket|timed? ?out/i.test(e)) return "couldn't reach the email service. Try again in a few minutes";
+  return e;
+}
 
 function dayText(d) {
   if (d === 0) return 'On the due date';
@@ -109,9 +117,11 @@ const NAV = [['dashboard', 'Dashboard'], ['invoices', 'Invoices'], ['clients', '
 
 const SITE_DESCRIPTION = 'Payment reminders for freelancers and small agencies. Kruux writes each one in your tone, sends it when you approve, and stops the day they pay.';
 
-function head(title, { description = '', social = false, jsonLd = null } = {}) {
+function head(title, { description = '', social = false, jsonLd = null, noindex = false, path = '' } = {}) {
   const base = (process.env.BASE_URL || '').replace(/\/$/, '');
-  const meta = description ? `<meta name="description" content="${esc(description)}">` : '';
+  const meta = (description ? `<meta name="description" content="${esc(description)}">` : '')
+    + (noindex ? '<meta name="robots" content="noindex">' : '')
+    + (base && path && !social ? `<link rel="canonical" href="${esc(base + path)}">` : '');
   const og = social ? `<meta property="og:type" content="website"><meta property="og:site_name" content="Kruux"><meta property="og:title" content="Kruux: ${esc(title)}"><meta property="og:description" content="${esc(description)}">${base ? `<meta property="og:url" content="${esc(base)}/"><link rel="canonical" href="${esc(base)}/">` : ''}${base ? `<meta property="og:image" content="${esc(base)}/static/og.jpg"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="Kruux: Stop chasing late invoices.">` : ''}<meta name="twitter:card" content="${base ? 'summary_large_image' : 'summary'}"><meta name="theme-color" content="#1f2ab0">` : '';
   const ld = jsonLd ? `<script type="application/ld+json">${json(jsonLd)}</script>` : '';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -127,7 +137,7 @@ function layout({ title, user, body, msg, err, banner = '', active = '' }) {
     const count = key === 'dashboard' && user.draftCount ? ` <span class="tab-count" aria-label="${plural(user.draftCount, 'reminder')} to review">${user.draftCount}</span>` : '';
     return `<a class="tab${active === key ? ' is-active' : ''}" href="/${key}"${active === key ? ' aria-current="page"' : ''}>${name}${count}</a>`;
   }).join('');
-  return `${head(title)}<body class="app">
+  return `${head(title, { noindex: true })}<body class="app">
 <a class="skip" href="#main">Skip to content</a>
 <header class="masthead">
   <a class="wordmark" href="/dashboard">Kruux</a>
@@ -140,7 +150,7 @@ function layout({ title, user, body, msg, err, banner = '', active = '' }) {
 }
 
 function publicLayout({ title, body, msg, err, bodyClass = '', scripts = '', meta = {} }) {
-  const nav = config.landingOnly() ? '' : '<nav class="pub-nav"><a href="/login">Log in</a></nav>';
+  const nav = config.landingOnly() ? '' : '<nav class="pub-nav" aria-label="Main"><a href="/payment-reminder-email-templates">Email templates</a><a href="/login">Log in</a><a class="btn btn-small" href="/signup">Start free</a></nav>';
   return `${head(title, meta)}<body class="public ${bodyClass}">
 <header class="pub-head"><a class="wordmark" href="/">Kruux</a>${nav}</header>
 ${flashes(msg, err)}${body}
@@ -338,11 +348,72 @@ ${entries.length ? `<div class="table-wrap"><table><thead><tr><th>Email</th><th>
   });
 }
 
+// The free templates page: the drafting engine's own output, for the "payment reminder email template" searches.
+const STEP_TIPS = [
+  "A heads-up before the due date isn't chasing. It gives your client's accounts team time to schedule the payment, and catches a lost invoice while there's still time.",
+  'Assume it slipped. In the first few days, a late invoice is usually sitting in someone\'s inbox, so keep it light and make it easy to reply.',
+  'Ask a question. "When can I expect payment?" asks for a reply, which a statement that the invoice is overdue doesn\'t.',
+  "Mention that you've written before, and ask for a date. If the person you're emailing doesn't pay invoices themselves, ask who does.",
+  'Be clear, not threatening. Ask for payment or a firm date, and only mention late fees if your contract includes them.',
+];
+
+function templatesPage({ templates }) {
+  const sequence = templates.map((t) => t.step);
+  const when = (o) => (o === 0 ? 'on the due date' : o < 0 ? `${plural(-o, 'day')} before the due date` : `${plural(o, 'day')} after the due date`);
+  const steps = templates.map(({ step, drafts }, i) => `<section class="tpl-step" aria-labelledby="tpl-${i}">
+  <h2 id="tpl-${i}">${esc(step.label)}, ${esc(when(step.offset))}</h2>
+  <p class="tpl-tip">${esc(STEP_TIPS[i] || '')}</p>
+  ${Object.entries(drafts).map(([tone, d]) => `<article class="letter tpl-letter" data-tone="${tone}">
+    <dl class="letter-head"><dt>Subject</dt><dd class="tpl-subject">${esc(d.subject)}</dd></dl>
+    <div class="letter-body tpl-body">${esc(d.body)}</div>
+    <div class="letter-actions"><button type="button" class="btn btn-small btn-quiet" data-copy>Copy email</button></div>
+  </article>`).join('')}
+</section>`).join('');
+  return publicLayout({
+    title: 'Payment reminder email templates',
+    bodyClass: 'templates',
+    meta: {
+      path: '/payment-reminder-email-templates',
+      description: 'Free payment reminder email templates for every stage of a late invoice, from a friendly heads-up to a final reminder. Warm, neutral and direct versions.',
+    },
+    body: `<div class="tpl" data-tone="warm">
+<header class="tpl-head">
+  <h1>Payment reminder email templates for late invoices</h1>
+  <p class="lede">Five polite emails to send when a client hasn't paid an invoice, from a heads-up before the due date to a final reminder a month later. Each one comes in three tones. Copy one, fill in the brackets, and send it.</p>
+  <fieldset class="seg" id="tpl-tone">
+    <legend>Tone</legend>
+    ${['warm', 'neutral', 'direct'].map((t, i) => `<label><input type="radio" name="tpl-tone" value="${t}"${i === 0 ? ' checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}
+  </fieldset>
+</header>
+<figure class="trail-band tpl-trail">
+  <figcaption>When to send each reminder, counted from the invoice's due date.</figcaption>
+  ${trailSvg({ sequence, label: 'When to send each payment reminder' })}
+</figure>
+${steps}
+<section class="tpl-step tpl-how" aria-labelledby="tpl-how">
+  <h2 id="tpl-how">How to ask a client for payment politely</h2>
+  <ul>
+    <li><strong>Put the invoice number in the subject line</strong>, so the email is easy to find and forward to whoever pays.</li>
+    <li><strong>Include the amount, the due date and a way to pay</strong>, every time. Each email should work on its own.</li>
+    <li><strong>Get firmer one step at a time.</strong> A first email should never read like a final notice.</li>
+    <li><strong>Stop as soon as they pay.</strong> A reminder after payment is the fastest way to sour a good client.</li>
+  </ul>
+</section>
+<section class="tpl-cta">
+  <h2>Let Kruux send these for you</h2>
+  <p>Kruux watches your unpaid invoices in Stripe, QuickBooks, Xero or a CSV. It writes each reminder in the tone you use with that client and sends it on the right day. It stops the day they pay.</p>
+  <a class="btn" href="/signup">Start free, no card needed</a>
+</section>
+</div>`,
+  });
+}
+
 function authForm(kind, { err, email = '' } = {}) {
   const signup = kind === 'signup';
   return publicLayout({
     title: signup ? 'Create your account' : 'Log in',
     bodyClass: 'auth',
+    meta: signup ? { path: '/signup', description: 'Create a free Kruux account. Import invoices from Stripe, QuickBooks, Xero or a CSV and let Kruux draft polite payment reminders. No card needed.' } : { noindex: true },
     err,
     body: `<section class="auth-sheet">
 <h1>${signup ? 'Create your account' : 'Log in to Kruux'}</h1>
@@ -351,6 +422,7 @@ function authForm(kind, { err, email = '' } = {}) {
   ${signup ? '<label>Your name<input name="name" autocomplete="name" required></label><label><span>Business name <span class="opt">optional</span></span><input name="businessName" autocomplete="organization"></label>' : ''}
   <label>Email<input type="email" name="email" value="${esc(email)}" autocomplete="email" required></label>
   <label><span>Password${signup ? ' <span class="opt">8 characters or more</span></span>' : ''}<input type="password" name="password" minlength="8" autocomplete="${signup ? 'new-password' : 'current-password'}" required></label>
+  <input type="hidden" name="timezone" data-detect-tz>
   <button class="btn">${signup ? 'Create account' : 'Log in'}</button>
 </form>
 <p class="quiet">${signup ? 'Already have an account? <a href="/login">Log in</a>' : 'New to Kruux? <a href="/signup">Create an account</a>'}</p>
@@ -361,15 +433,17 @@ function authForm(kind, { err, email = '' } = {}) {
 // ---------------------------------------------------------------------------
 // App pages
 // ---------------------------------------------------------------------------
-function dashboard({ paid, user, summary, sequence, points, drafts, upcoming, recent, emailMode, banner, msg, err }) {
+function dashboard({ paid, user, summary, sequence, points, drafts: allDrafts, upcoming, recent, emailMode, banner, msg, err }) {
   const firstName = (user.name || '').split(' ')[0];
   const sentence = summary.openCount
     ? `You're owed ${fig(summary.outstandingN, summary.cur)} across ${plural(summary.openCount, 'invoice')}.${summary.overdueN > 0 ? ` ${fig(summary.overdueN, summary.cur)} of that is overdue.` : ' None of it is overdue yet.'}`
     : 'No unpaid invoices right now.';
-  const draftRows = drafts.map((r) => `<li class="draft">
+  const failed = allDrafts.filter((r) => r.status === 'failed');
+  const drafts = allDrafts.filter((r) => r.status !== 'failed');
+  const draftRows = [...failed, ...drafts].map((r) => `<li class="draft${r.status === 'failed' ? ' draft-failed' : ''}">
     <a class="draft-main" href="/reminders/${r.id}"><span class="draft-who">${esc(r.clientName)}, ${esc(r.invoiceNumber)}</span><span class="draft-subj">${esc(r.subject)}</span></a>
-    <span class="draft-step">${esc(r.stepLabel)}</span>
-    <form method="post" action="/reminders/${r.id}/send"><button class="btn btn-small">Send</button></form></li>`).join('');
+    <span class="draft-step"${r.status === 'failed' ? ` title="${esc(r.error || '')}"` : ''}>${r.status === 'failed' ? `Not sent: ${esc(sendError(r.error))}` : esc(r.stepLabel)}</span>
+    <form method="post" action="/reminders/${r.id}/send"><button class="btn btn-small">${r.status === 'failed' ? 'Try again' : 'Send'}</button></form></li>`).join('');
   return layout({
     title: 'Dashboard', user, banner, msg, err, active: 'dashboard',
     body: `<div class="page-head">
@@ -381,7 +455,7 @@ ${points.length ? `<figure class="trail-fig">${trailSvg({ sequence, points, labe
     : `<div class="empty"><p>Add your unpaid invoices and they'll appear here on your reminder sequence.</p><a class="btn" href="/invoices">Add invoices</a></div>`}
 <section class="review">
   <h2>Waiting for your review</h2>
-  ${drafts.length ? `<ul class="drafts">${draftRows}</ul>${paid ? `<form method="post" action="/reminders/send-all"><button class="btn">Send all ${drafts.length}</button></form>` : ''}`
+  ${failed.length || drafts.length ? `<ul class="drafts">${draftRows}</ul>${paid && drafts.length ? `<form method="post" action="/reminders/send-all"><button class="btn">Send all ${drafts.length}</button></form>` : ''}`
     : `<p class="quiet">${!paid ? 'Nothing to review. Choose “Draft due reminders” to write any that are due today.' : user.autoSend ? 'Auto-send is on, so reminders go out as soon as they are written.' : 'Nothing to review. New drafts show up here on the day a reminder is due.'}</p>`}
 </section>
 <div class="cols">
@@ -529,6 +603,8 @@ ${!paid ? `<div class="form">${trailSvg({ sequence, label: 'Your reminder sequen
   <div class="fields"><label>Your name<input name="name" value="${esc(user.name)}"></label><label>Business name<input name="businessName" value="${esc(user.businessName)}"></label></div>
   <div class="fields"><label>Name shown on emails<input name="fromName" value="${esc(user.fromName)}" placeholder="${esc(user.name)}"></label><label>Replies go to<input type="email" name="replyTo" value="${esc(user.replyTo)}" placeholder="${esc(user.email)}"></label></div>
   <label>Signature<textarea name="signature" rows="3" placeholder="${esc(user.name)}">${esc(user.signature)}</textarea></label>
+  <label><span>Time zone <span class="opt">reminders are written on your calendar day</span></span><select name="timezone">
+    <option value="">UTC</option>${timeZones.map((z) => `<option${z === user.timezone ? ' selected' : ''}>${esc(z)}</option>`).join('')}</select></label>
   ${paid ? `<label class="check"><input type="checkbox" name="autoSend" ${user.autoSend ? 'checked' : ''}> Send reminders automatically, without waiting for my review</label>`
     : '<p class="quiet locked">Automatic sending is part of the <a href="/billing">paid plan</a>. On the free plan you review and send each reminder.</p>'}
   <p class="quiet">${emailMode === 'preview' ? 'Email is in preview mode: reminders go to your Outbox only.' : `Email is sent through ${esc(emailMode === 'smtp' ? 'your SMTP server' : 'Resend')}.`}</p>
@@ -545,11 +621,16 @@ ${emails.map((e) => `<article class="letter letter-sent"><dl class="letter-head"
   });
 }
 
-function billingPage({ user, enabled, paid, price, limit, open, msg, err }) {
+function billingPage({ user, enabled, paid, price, limit, open, results: r, msg, err }) {
+  const tally = r && r.sentCount ? `<dl class="tally">
+  <div><dt>Reminders sent</dt><dd class="fig">${r.sentCount}</dd></div>
+  <div><dt>Invoices paid after a reminder</dt><dd class="fig">${r.paidCount}</dd></div>
+  <div><dt>Paid on those invoices</dt><dd class="fig">${esc(money(r.paidN, r.cur))}</dd></div>
+</dl>` : '';
   const lists = planLists({ price, limit });
   const body = !enabled ? '<section class="panel panel-narrow"><p>Billing isn\'t set up on this server, so every account has the paid plan’s features.</p></section>'
-    : paid ? `<section class="panel panel-narrow"><p>You’re on the paid plan, <span class="fig">${esc(price)}</span> a month. Reminders are drafted on schedule${user.autoSend ? ' and sent automatically' : ''}.</p><form method="post" action="/billing/portal"><button class="btn btn-quiet">Manage subscription</button></form></section>`
-    : `<p class="summary">You’re on the free plan, tracking ${open} of ${limit} open invoices.</p>
+    : paid ? `<section class="panel panel-narrow"><p>You’re on the paid plan, <span class="fig">${esc(price)}</span> a month. Reminders are drafted on schedule${user.autoSend ? ' and sent automatically' : ''}.</p>${tally}<form method="post" action="/billing/portal"><button class="btn btn-quiet">Manage subscription</button></form></section>`
+    : `<p class="summary">You’re on the free plan, tracking ${open} of ${limit} open invoices.</p>${tally}
 <div class="plan-cols plan-cols-app">${planColumns(lists, 'h2')}</div>
 <form method="post" action="/billing/checkout"><button class="btn">Upgrade for ${esc(price)} a month</button></form>
 <p class="quiet">Cancel any time. If you do, you keep your invoices and reminder history on the free plan.</p>`;
@@ -558,7 +639,7 @@ function billingPage({ user, enabled, paid, price, limit, open, msg, err }) {
 
 function errorPage(user, statusCode, message) {
   const body = `<section class="empty"><h1>${statusCode === 404 ? "This page doesn't exist" : 'Something went wrong'}</h1><p>${esc(message)}</p><a class="btn" href="/">Go to the start</a></section>`;
-  return user ? layout({ title: 'Error', user, body }) : publicLayout({ title: 'Error', body: `<main class="auth-sheet">${body}</main>` });
+  return user ? layout({ title: 'Error', user, body }) : publicLayout({ title: 'Error', meta: { noindex: true }, body: `<div class="auth-sheet">${body}</div>` });
 }
 
-module.exports = { esc, layout, landing, authForm, dashboard, invoicesPage, invoiceDetail, clientsPage, reminderPage, settingsPage, outboxPage, billingPage, errorPage, trailSvg, freeBanner, waitlistNotice, waitlistAction, waitlistAdmin, privacyPage, planLists, SITE_DESCRIPTION };
+module.exports = { esc, layout, landing, authForm, dashboard, invoicesPage, invoiceDetail, clientsPage, reminderPage, settingsPage, outboxPage, billingPage, templatesPage, errorPage, trailSvg, freeBanner, waitlistNotice, waitlistAction, waitlistAdmin, privacyPage, planLists, SITE_DESCRIPTION };
